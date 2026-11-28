@@ -4,21 +4,26 @@
 // Alle Zeitstempel werden relativ zur echten Uhr verschoben, damit die Ansicht aktuell wirkt.
 
 import { readFileSync } from "node:fs";
-import { startLiveServer } from "./live.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildLogResponse, readLiveFileInfo, startLiveServer } from "./live.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/overview.json", import.meta.url), "utf8"),
 );
+
+const JOBS_DIR = new URL("./fixtures/jobs/", import.meta.url);
+const MAX_LOG_BYTES = 512 * 1024;
+const MAX_ERR_LOG_BYTES = 64 * 1024;
 
 function shift(iso, offsetMs) {
   if (typeof iso !== "string" || Number.isNaN(Date.parse(iso))) return iso;
   return new Date(Date.parse(iso) + offsetMs).toISOString();
 }
 
-function overview(now) {
-  const offsetMs = now.getTime() - Date.parse(fixture.now);
+function buildOverview(base, now) {
+  const offsetMs = now.getTime() - Date.parse(base.now);
 
-  const jobs = fixture.jobs.map((job) => {
+  const jobs = base.jobs.map((job) => {
     const startedAt = shift(job.startedAt, offsetMs);
     const elapsedSec = startedAt
       ? Math.max(0, Math.round((now.getTime() - Date.parse(startedAt)) / 1000))
@@ -38,7 +43,7 @@ function overview(now) {
     };
   });
 
-  const recent = fixture.recent.map((entry) => ({
+  const recent = base.recent.map((entry) => ({
     ...entry,
     finishedAt: shift(entry.finishedAt, offsetMs),
   }));
@@ -47,17 +52,56 @@ function overview(now) {
     now: now.toISOString(),
     demo: true,
     runner: {
-      ...fixture.runner,
-      lastTickAt: shift(fixture.runner.lastTickAt, offsetMs),
+      ...base.runner,
+      lastTickAt: shift(base.runner.lastTickAt, offsetMs),
     },
     jobs,
     recent,
   };
 }
 
-const source = { overview };
-const host = "0.0.0.0";
-const port = Number(process.env.PORT ?? 3000);
+/**
+ * Fixture-Quelle für den Demo-Modus. Details und Logs kommen ausschliesslich aus
+ * den fest eingebauten IDs unter live/fixtures/jobs/; kein Pfad aus der Anfrage.
+ */
+export function createDemoSource(base = fixture) {
+  const knownIds = new Set(base.jobs.map((job) => job.id));
 
-await startLiveServer({ host, port, source, demo: true });
-console.log(`[live-demo] http://${host}:${port} (Demo-Modus, ${fixture.jobs.length} Beispiel-Jobs)`);
+  function overview(now) {
+    return buildOverview(base, now);
+  }
+
+  function job(id, now) {
+    if (typeof id !== "string" || !knownIds.has(id)) return null;
+    return buildOverview(base, now).jobs.find((entry) => entry.id === id) ?? null;
+  }
+
+  function log(id, tail) {
+    if (typeof id !== "string" || !knownIds.has(id)) return null;
+
+    const dir = new URL(`${id}/`, JOBS_DIR);
+    const err = readLiveFileInfo(fileURLToPath(new URL("claude.err", dir)), MAX_ERR_LOG_BYTES);
+    const errBytes = err ? err.size - err.start : 0;
+    const budget = Math.max(0, MAX_LOG_BYTES - errBytes);
+    const jsonl = readLiveFileInfo(fileURLToPath(new URL("claude.jsonl", dir)), budget);
+    return buildLogResponse(id, jsonl, err, tail);
+  }
+
+  return { overview, job, log };
+}
+
+function isMainModule() {
+  const entry = process.argv[1];
+  return typeof entry === "string" && import.meta.url === pathToFileURL(entry).href;
+}
+
+if (isMainModule()) {
+  const source = createDemoSource();
+  const host = "0.0.0.0";
+  const port = Number(process.env.PORT ?? 3000);
+
+  await startLiveServer({ host, port, source, demo: true });
+  console.log(
+    `[live-demo] http://${host}:${port} (Demo-Modus, ${fixture.jobs.length} Beispiel-Jobs)`,
+  );
+}

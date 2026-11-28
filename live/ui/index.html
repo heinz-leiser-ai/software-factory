@@ -105,7 +105,7 @@
       .links { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 14px; font-size: 13px; }
       .links a { color: inherit; text-underline-offset: 3px; }
       .links a:focus-visible, .recent a:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-      .log-link { color: var(--muted); text-decoration: none; border-bottom: 1px dotted currentColor; }
+      .log-link { color: var(--muted); text-decoration: none; border-bottom: 1px dotted currentColor; cursor: pointer; }
       h2 {
         font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em;
         color: var(--muted); margin: 30px 0 8px;
@@ -119,6 +119,57 @@
       .recent-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
       .recent a { color: inherit; text-underline-offset: 3px; }
       .empty { color: var(--muted); font-size: 13px; border: 1px dashed var(--border); border-radius: 10px; padding: 18px; }
+      /* Log-Drawer: rechts eingeschoben, unter 480 px Vollbild. */
+      .drawer {
+        width: min(720px, 100vw);
+        max-width: none;
+        height: 100dvh;
+        max-height: 100dvh;
+        margin: 0 0 0 auto;
+        padding: 0;
+        border: 0;
+        border-left: 1px solid var(--border);
+        background: var(--panel);
+        color: var(--text);
+        box-shadow: var(--shadow);
+      }
+      .drawer:not([open]) { display: none; }
+      .drawer[open] { display: flex; flex-direction: column; }
+      .drawer::backdrop { background: rgb(15 23 42 / 45%); }
+      .drawer-head {
+        display: flex; align-items: center; gap: 12px;
+        padding: 14px 16px; border-bottom: 1px solid var(--border);
+      }
+      .drawer-head h2 {
+        flex: 1; margin: 0; font-size: 15px; letter-spacing: 0;
+        text-transform: none; color: var(--text); overflow-wrap: anywhere;
+      }
+      .drawer-close {
+        font: inherit; font-size: 13px; color: var(--text); background: transparent;
+        border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; cursor: pointer;
+      }
+      .drawer-close:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+      .drawer-body { flex: 1; overflow: auto; padding: 12px 16px 24px; }
+      .drawer-status { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+      .drawer-status.error { color: var(--danger); font-weight: 600; }
+      .log-block { margin-top: 14px; }
+      .log-block h3 {
+        margin: 0 0 6px; font-size: 12px; letter-spacing: 0.06em;
+        text-transform: uppercase; color: var(--muted);
+      }
+      .log-note { margin: 0 0 6px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+      .log-lines {
+        margin: 0; padding: 10px 12px; border-radius: 8px;
+        background: color-mix(in srgb, var(--border) 35%, transparent);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
+      }
+      @media (max-width: 480px) {
+        .drawer {
+          width: 100vw; height: 100dvh; max-height: 100dvh;
+          margin: 0; border-left: 0; border-radius: 0;
+        }
+      }
       footer { margin-top: 32px; color: var(--muted); font-size: 12px; }
       @media (max-width: 480px) {
         main { padding: 16px 14px 32px; }
@@ -143,9 +194,29 @@
 
       <footer>
         Read-only-Ansicht der laufenden Factory-Jobs. Die Seite fragt die Übersicht alle zwei
-        Sekunden neu ab; Logs werden in einem späteren Schritt ergänzt.
+        Sekunden neu ab; Logs werden nur auf Anforderung geladen.
       </footer>
     </main>
+
+    <dialog class="drawer" id="log-drawer" aria-labelledby="log-title">
+      <div class="drawer-head">
+        <h2 id="log-title">Log</h2>
+        <button class="drawer-close" id="log-close" type="button">Schliessen</button>
+      </div>
+      <div class="drawer-body" id="log-body">
+        <p class="drawer-status" id="log-status" role="status">Lade Log …</p>
+        <section class="log-block" id="log-jsonl-block">
+          <h3>claude.jsonl</h3>
+          <p class="log-note" id="log-jsonl-note" hidden></p>
+          <pre class="log-lines" id="log-jsonl"></pre>
+        </section>
+        <section class="log-block" id="log-err-block">
+          <h3>claude.err</h3>
+          <p class="log-note" id="log-err-note" hidden></p>
+          <pre class="log-lines" id="log-err"></pre>
+        </section>
+      </div>
+    </dialog>
 
     <script type="module">
       const phaseLabel = {
@@ -323,9 +394,12 @@
         if (prUrl) links.append(link("PR", prUrl));
         const logLink = el("a", "log-link", "Log");
         logLink.href = "#";
-        logLink.setAttribute("aria-disabled", "true");
-        logLink.title = "Log folgt in einem späteren Schritt";
-        logLink.addEventListener("click", (event) => event.preventDefault());
+        logLink.setAttribute("role", "button");
+        logLink.title = "Log anzeigen";
+        logLink.addEventListener("click", (event) => {
+          event.preventDefault();
+          void openLog(job);
+        });
         links.append(logLink);
         article.append(links);
 
@@ -348,6 +422,137 @@
         if (finished) item.append(el("span", "recent-meta", finished));
         return item;
       }
+
+      // ---------- Log-Drawer ----------
+      const drawer = document.getElementById("log-drawer");
+      const logBody = document.getElementById("log-body");
+      const logStatus = document.getElementById("log-status");
+      let logRequest = 0;
+
+      function jobTitle(job) {
+        if (job.mode === "improve") return "Verbesserungslauf";
+        if (typeof job.repo === "string" && job.repo && job.issue > 0) {
+          return `${job.repo}#${job.issue}`;
+        }
+        return "Job";
+      }
+
+      /** Nur in der Nähe des Endes bleibt die Ansicht beim Nachladen unten. */
+      function nearBottom(node) {
+        return node.scrollHeight - node.scrollTop - node.clientHeight <= 40;
+      }
+
+      function setNote(node, note) {
+        if (typeof note === "string" && note.length > 0) {
+          node.textContent = note;
+          node.hidden = false;
+        } else {
+          node.textContent = "";
+          node.hidden = true;
+        }
+      }
+
+      function renderLogChunk(blockId, preId, noteId, chunk, fallbackLines) {
+        const block = document.getElementById(blockId);
+        const pre = document.getElementById(preId);
+        const note = document.getElementById(noteId);
+        const lines =
+          chunk && Array.isArray(chunk.lines)
+            ? chunk.lines
+            : Array.isArray(fallbackLines)
+              ? fallbackLines
+              : [];
+        pre.textContent = lines.map((entry) => String(entry)).join("\n");
+        let noteText = chunk && typeof chunk.note === "string" ? chunk.note : "";
+        if (lines.length === 0 && !noteText) noteText = "Keine Zeilen.";
+        setNote(note, noteText);
+        block.hidden = false;
+      }
+
+      function clearLog() {
+        for (const [blockId, preId, noteId] of [
+          ["log-jsonl-block", "log-jsonl", "log-jsonl-note"],
+          ["log-err-block", "log-err", "log-err-note"],
+        ]) {
+          document.getElementById(blockId).hidden = true;
+          document.getElementById(preId).textContent = "";
+          setNote(document.getElementById(noteId), "");
+        }
+      }
+
+      function closeLog() {
+        logRequest += 1;
+        if (typeof drawer.close === "function" && drawer.open) {
+          drawer.close();
+        } else {
+          drawer.removeAttribute("open");
+        }
+      }
+
+      async function openLog(job) {
+        const jobId = typeof job.id === "string" ? job.id : "";
+        if (!jobId) return;
+
+        document.getElementById("log-title").textContent = `Log · ${jobTitle(job)}`;
+        if (typeof drawer.showModal === "function") {
+          if (!drawer.open) drawer.showModal();
+        } else {
+          drawer.setAttribute("open", "");
+        }
+
+        // Erst nach dem Öffnen messen: geschlossen hat der Body keine Höhe.
+        // Wer hochgescrollt hat, bleibt oben; wer unten war, sieht das Neueste.
+        const stick = nearBottom(logBody);
+        clearLog();
+        logStatus.textContent = "Lade Log …";
+        logStatus.classList.remove("error");
+
+        const requestId = ++logRequest;
+        try {
+          const res = await fetch(`api/jobs/${encodeURIComponent(jobId)}/log?tail=300`, {
+            cache: "no-store",
+          });
+          if (requestId !== logRequest) return;
+
+          if (!res.ok) {
+            let message = `Log konnte nicht geladen werden (HTTP ${res.status}).`;
+            try {
+              const problem = await res.json();
+              if (problem && typeof problem.error === "string") {
+                message = `Log konnte nicht geladen werden: ${problem.error}`;
+              }
+            } catch {
+              // Antwort ohne JSON: die HTTP-Meldung bleibt.
+            }
+            logStatus.textContent = message;
+            logStatus.classList.add("error");
+            return;
+          }
+
+          const data = await res.json();
+          if (requestId !== logRequest) return;
+
+          logStatus.textContent =
+            data && data.truncated ? "Log geladen (gekürzt)." : "Log geladen.";
+          renderLogChunk("log-jsonl-block", "log-jsonl", "log-jsonl-note", data.jsonl, data.lines);
+          renderLogChunk("log-err-block", "log-err", "log-err-note", data.err, []);
+          if (stick) logBody.scrollTop = logBody.scrollHeight;
+        } catch {
+          if (requestId !== logRequest) return;
+          logStatus.textContent =
+            "Log konnte nicht geladen werden. Bitte Verbindung prüfen und erneut öffnen.";
+          logStatus.classList.add("error");
+        }
+      }
+
+      document.getElementById("log-close").addEventListener("click", closeLog);
+      drawer.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        closeLog();
+      });
+      drawer.addEventListener("close", () => {
+        logRequest += 1;
+      });
 
       function render(data) {
         const runner = data.runner ?? {};
