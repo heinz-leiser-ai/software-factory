@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init","session_id":"demo-2","timestamp":"2026-11-28T15:12:03Z"}
+{"type":"assistant","session_id":"demo-2","timestamp":"2026-11-28T15:12:20Z","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"docs/live-factory-dashboard.md"}}]}}
+{"type":"assistant","session_id":"demo-2","timestamp":"2026-11-28T15:20:11Z","message":{"content":[{"type":"tool_use","name":"Grep","input":{"pattern":"createLiveServer","path":"live"}}]}}
+{"type":"assistant","session_id":"demo-2","timestamp":"2026-11-28T15:31:40Z","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"node --test live/live.test.ts"}}]}}
+{"type":"result","session_id":"demo-2","timestamp":"2026-11-28T15:32:02Z","subtype":"success","result":"Tests grün."}
+{"type":"system","subtype":"init","session_id":"demo-2b","timestamp":"2026-11-28T15:35:00Z"}
+{"type":"assistant","session_id":"demo-2b","timestamp":"2026-11-28T15:38:12Z","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"live/ui/index.html"}}]}}
+{"type":"assistant","session_id":"demo-2b","timestamp":"2026-11-28T15:41:48Z","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"live/ui/index.html"}}]}}
+{"type":"assistant","session_id":"demo-2b","timestamp":"2026-11-28T15:41:55Z","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"live/live.ts"}}]}}

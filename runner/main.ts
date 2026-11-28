@@ -7,7 +7,15 @@ import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
+import type { Server } from "node:http";
 import { join } from "node:path";
+import {
+  createDockerSource, LIVE_DEFAULTS, startLiveServer,
+  type LiveConfig, type LiveSource,
+} from "../live/live.ts";
+import { redact } from "../live/redact.ts";
+
+export { redact };
 
 export type Config = {
   repos: string[];
@@ -32,6 +40,8 @@ export type Config = {
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */
   preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
+  /** Live-Leitstand auf 127.0.0.1. Standardmässig aus; ohne `enabled` wird kein Port geöffnet. */
+  live?: LiveConfig;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -64,6 +74,8 @@ const LEGACY: Record<string, string> = {
 let CONTAINER_UID = 1001; // Nutzer im Job-Image, wird beim Start aus dem Image gelesen
 /** GitHub-Login, unter dem die Factory kommentiert. Nur Marker dieses Logins zählen als Factory-Zustand. */
 let FACTORY_LOGIN = "";
+/** Zeitpunkt des letzten abgeschlossenen Ticks; der Live-Leitstand liest ihn. */
+let lastTickAt: string | null = null;
 export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
 
 function log(event: string, data: Record<string, unknown> = {}) {
@@ -76,7 +88,29 @@ export function loadConfig(path = CONFIG_PATH): Config {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ...c,
+    // Sichere Standardwerte, auch wenn die Config nur einzelne Live-Felder setzt
+    live: { ...LIVE_DEFAULTS, ...c.live },
   };
+}
+
+/**
+ * Startet den Live-Server nur bei `live.enabled`, bindet ausschliesslich
+ * 127.0.0.1 und fängt Startfehler ab. Ein Fehler beendet den Runner nicht.
+ */
+export async function startLiveSafe(
+  cfg: Config,
+  source: LiveSource,
+  start: typeof startLiveServer = startLiveServer,
+): Promise<Server | null> {
+  if (!cfg.live?.enabled) return null;
+  try {
+    const server = await start({ host: "127.0.0.1", port: cfg.live.port, source });
+    log("live:started", { url: `http://127.0.0.1:${cfg.live.port}` });
+    return server;
+  } catch (e) {
+    log("live:error", { error: String(e) });
+    return null;
+  }
 }
 
 async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
@@ -132,15 +166,6 @@ export function writeJobFile(path: string, content: string, uid = CONTAINER_UID,
 const readJobJson = (path: string, maxBytes = 200_000): any => {
   try { return JSON.parse(readJobFile(path, maxBytes) ?? ""); } catch { return null; }
 };
-
-/** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
-export function redact(text: string): string {
-  return text
-    .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]")
-    .replace(/ANTHROPIC_CUSTOM_HEADERS=[^\n]*/g, "ANTHROPIC_CUSTOM_HEADERS=[entfernt]");
-}
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
@@ -461,7 +486,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const seconds = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
-    status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
+    status: metricStatus, pr: status.pr ?? null, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
     turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: cfg.model,
   }) + "\n");
 
@@ -487,7 +512,9 @@ async function finish(cfg: Config, c: Container, reason?: string) {
 const CADDYFILE = "/etc/software-factory/Caddyfile";
 const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mit Passwort)
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
-let caddyHash: string | null = null;
+// bcrypt-Hashes pro Passwort. Der Cache schlüsselt auf das Passwort, damit nach
+// einer Passwortänderung ein neuer Hash entsteht; Preview und Live teilen ihn.
+const caddyHashes = new Map<string, string>();
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
 const previewNoticePosted = new Set<string>();
 
@@ -507,20 +534,71 @@ async function listPreviews(): Promise<Preview[]> {
 export const previewLink = (cfg: Config, slot: number) =>
   cfg.preview?.domain ? `https://${cfg.preview.domain}:${PREVIEW_PORT(slot)}` : `http://${cfg.preview?.host}:${PREVIEW_PORT(slot)}`;
 
-export function caddyConfig(cfg: Config, slots: number[], hash: string): string {
+/** Soll der Live-Leitstand über den Domain-Block erreichbar sein? Nur mit Domain, aktiv und Passwort. */
+const liveRouteWanted = (cfg: Config) =>
+  !!cfg.preview?.domain && cfg.live?.enabled === true && !!cfg.live.password;
+
+/**
+ * Domain-Block der Haupt-Domain. Der Live-Leitstand liegt unter /live und bekommt
+ * eine eigene Basic Auth. Die Live-Routen stehen in einem `route`-Block, damit sie
+ * unabhängig von der Caddy-Direktiven-Sortierung vor dem respond-Fallback greifen.
+ */
+function domainBlock(cfg: Config, domain: string, liveHash?: string): string {
+  const notice = `respond "Software Factory: Vorschauen laufen auf eigenen Ports." 200`;
+  if (!liveHash || !liveRouteWanted(cfg)) return `${domain} {\n  ${notice}\n}`;
+  const port = cfg.live?.port ?? 7350;
+  return [
+    `${domain} {`,
+    `  route {`,
+    `    redir /live /live/ 308`,
+    `    handle_path /live/* {`,
+    `      basic_auth {`,
+    `        factory ${liveHash}`,
+    `      }`,
+    `      reverse_proxy 127.0.0.1:${port}`,
+    `    }`,
+    `    ${notice}`,
+    `  }`,
+    `}`,
+  ].join("\n");
+}
+
+export function caddyConfig(cfg: Config, slots: number[], hash: string, liveHash?: string): string {
   const domain = cfg.preview?.domain;
   // Mit Domain holt Caddy selbst ein Zertifikat (Ports 80 und 443 müssen erreichbar sein). Ohne Domain nur HTTP.
   const global = domain ? `{\n  admin localhost:2019\n}` : `{\n  auto_https off\n  admin localhost:2019\n}`;
   const blocks = slots.map((slot) =>
     `${domain ? `${domain}:${PREVIEW_PORT(slot)}` : `:${PREVIEW_PORT(slot)}`} {\n  basic_auth {\n    factory ${hash}\n  }\n  reverse_proxy 127.0.0.1:${INTERNAL_PORT(slot)}\n}`);
-  if (domain) blocks.unshift(`${domain} {\n  respond "Software Factory: Vorschauen laufen auf eigenen Ports." 200\n}`);
+  if (domain) blocks.unshift(domainBlock(cfg, domain, liveHash));
   return `${global}\n\n${blocks.join("\n\n")}\n`;
+}
+
+/**
+ * bcrypt-Hash für ein Passwort. Pro Passwort wird der Hash einmal berechnet und
+ * zwischengespeichert; eine Passwortänderung ergibt so einen neuen Hash statt
+ * des alten. Preview und Live nutzen denselben Cache, ihre Passwörter bleiben
+ * aber getrennt.
+ */
+export async function bcryptHash(
+  password: string,
+  run: (args: string[]) => Promise<string> = docker,
+): Promise<string> {
+  const cached = caddyHashes.get(password);
+  if (cached) return cached;
+  const hash = (await run([
+    "run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", password,
+  ])).trim();
+  caddyHashes.set(password, hash);
+  return hash;
 }
 
 async function writeCaddy(cfg: Config, previews: Preview[]) {
   if (!cfg.preview) return;
-  if (!caddyHash) caddyHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", cfg.preview.password])).trim();
-  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), caddyHash));
+  const previewHash = await bcryptHash(cfg.preview.password);
+  // Eigener Hash für das Live-Passwort, getrennt vom Preview-Hash. Ohne Live-Route wird kein Hash berechnet.
+  const livePassword = liveRouteWanted(cfg) ? cfg.live?.password : undefined;
+  const liveHash = livePassword ? await bcryptHash(livePassword) : undefined;
+  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), previewHash, liveHash));
   const running = (await docker(["ps", "--filter", "name=^sf-caddy$", "--format", "{{.Names}}"])).trim();
   if (!running || !caddyFresh) {
     await docker(["rm", "-f", "sf-caddy"]).catch(() => {});
@@ -805,6 +883,18 @@ async function main() {
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
   await initBoard(cfg);
+  // Live-Leitstand einmal starten; ein Startfehler wird protokolliert und beendet den Runner nicht
+  await startLiveSafe(cfg, createDockerSource({
+    dataDir: cfg.dataDir,
+    repos: cfg.repos,
+    factoryRepo: cfg.factoryRepo,
+    maxParallel: cfg.maxParallel,
+    pollSeconds: cfg.pollSeconds,
+    docker,
+    staleAfterSeconds: cfg.live?.staleAfterSeconds,
+    quietAfterSeconds: cfg.live?.quietAfterSeconds,
+    lastTickAt: () => lastTickAt,
+  }));
   log("runner:started", {
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
@@ -814,6 +904,7 @@ async function main() {
     try {
       cfg = loadConfig();
       await tick(cfg);
+      lastTickAt = new Date().toISOString();
     } catch (e) {
       log("tick:error", { error: String(e) });
     }

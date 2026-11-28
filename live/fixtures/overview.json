@@ -3,13 +3,13 @@
   "runner": {
     "lastTickAt": "2026-11-28T15:41:52Z",
     "pollSeconds": 60,
-    "maxParallel": 2,
-    "usedSlots": 1,
-    "freeSlots": 1
+    "maxParallel": 4,
+    "usedSlots": 4,
+    "freeSlots": 0
   },
   "jobs": [
     {
-      "id": "sf-demo-factory-live-1",
+      "id": "sf-heinz-leiser-ai-software-factory-2",
       "repo": "heinz-leiser-ai/software-factory",
       "issue": 2,
       "issueUrl": "https://github.com/heinz-leiser-ai/software-factory/issues/2",
@@ -27,9 +27,120 @@
       "lastLog": "Edit live/live.ts",
       "lastEventAt": "2026-11-28T15:41:55Z",
       "health": "ok",
+      "lastEventAgeSec": 5,
       "pr": null,
-      "summary": null
+      "summary": null,
+      "container": {
+        "name": "sf-heinz-leiser-ai-software-factory-2",
+        "image": "software-factory-job:latest",
+        "running": true,
+        "exitCode": null
+      }
+    },
+    {
+      "id": "sf-heinz-leiser-ai-factory-test-7",
+      "repo": "heinz-leiser-ai/factory-test",
+      "issue": 7,
+      "issueUrl": "https://github.com/heinz-leiser-ai/factory-test/issues/7",
+      "phase": "check",
+      "mode": "new",
+      "status": "working",
+      "step": "checking",
+      "startedAt": "2026-11-28T15:36:20Z",
+      "elapsedSec": 340,
+      "activity": {
+        "tool": "Read",
+        "detail": "docs/spec.md",
+        "at": "2026-11-28T15:38:50Z"
+      },
+      "lastLog": "Read docs/spec.md",
+      "lastEventAt": "2026-11-28T15:38:50Z",
+      "health": "quiet",
+      "lastEventAgeSec": 190,
+      "pr": null,
+      "summary": null,
+      "container": {
+        "name": "sf-heinz-leiser-ai-factory-test-7",
+        "image": "software-factory-job:latest",
+        "running": true,
+        "exitCode": null
+      }
+    },
+    {
+      "id": "sf-heinz-leiser-ai-shop-21",
+      "repo": "heinz-leiser-ai/shop",
+      "issue": 21,
+      "issueUrl": "https://github.com/heinz-leiser-ai/shop/issues/21",
+      "phase": "accept",
+      "mode": "rework",
+      "status": "working",
+      "step": "accepting",
+      "startedAt": "2026-11-28T15:20:00Z",
+      "elapsedSec": 1320,
+      "activity": {
+        "tool": "Bash",
+        "detail": "npm run test:e2e",
+        "at": "2026-11-28T15:29:00Z"
+      },
+      "lastLog": "Bash npm run test:e2e",
+      "lastEventAt": "2026-11-28T15:29:00Z",
+      "health": "stale",
+      "lastEventAgeSec": 780,
+      "pr": "https://github.com/heinz-leiser-ai/shop/pull/42",
+      "summary": "Letzte Abnahme: offene Punkte zu Fehlerzuständen.",
+      "container": {
+        "name": "sf-heinz-leiser-ai-shop-21",
+        "image": "software-factory-job:latest",
+        "running": true,
+        "exitCode": null
+      }
+    },
+    {
+      "id": "sf-improve",
+      "repo": "heinz-leiser-ai/software-factory",
+      "issue": 0,
+      "issueUrl": "",
+      "phase": "improve",
+      "mode": "improve",
+      "status": null,
+      "step": null,
+      "startedAt": "2026-11-28T15:28:00Z",
+      "elapsedSec": 840,
+      "activity": null,
+      "lastLog": null,
+      "lastEventAt": null,
+      "health": "no-events",
+      "lastEventAgeSec": null,
+      "pr": null,
+      "summary": null,
+      "container": {
+        "name": "sf-improve",
+        "image": "software-factory-job:latest",
+        "running": true,
+        "exitCode": null
+      }
     }
   ],
-  "recent": []
+  "recent": [
+    {
+      "repo": "heinz-leiser-ai/shop",
+      "issue": 18,
+      "phase": "check",
+      "mode": "rework",
+      "status": "built",
+      "seconds": 540,
+      "pr": null,
+      "finishedAt": "2026-11-28T15:37:30Z"
+    },
+    {
+      "repo": "heinz-leiser-ai/factory-test",
+      "issue": 4,
+      "phase": "build",
+      "mode": "new",
+      "status": "accepted",
+      "seconds": 1260,
+      "pr": "https://github.com/heinz-leiser-ai/factory-test/pull/38",
+      "finishedAt": "2026-11-28T15:30:00Z"
+    }
+  ]
 }

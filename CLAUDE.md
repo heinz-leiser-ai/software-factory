@@ -18,6 +18,6 @@ Single-Context: `GLOSSARY.md` und `docs/adr/`. Siehe `docs/agents/domain.md`.
 
 ## Befehle
 
-- Tests: `node --test runner/main.test.ts`
+- Tests: `node --test runner/main.test.ts live/live.test.ts`
 - Demo: `node live/demo.mjs` (Port über `PORT`, Standard 3000)
 - Auf dem Server: `factory-rollout` (pull, Job-Image bauen, Dienst neu starten)

@@ -5,12 +5,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
+  bcryptHash, buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, loadConfig,
+  readJobFile, redact, reworksSinceApproval, setFactoryLogin, startLiveSafe, writeJobFile,
+  type Config,
 } from "./main.ts";
+import { LIVE_DEFAULTS, type LiveSource } from "../live/live.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -19,6 +22,92 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
 });
 const c = (login: string, body: string) => ({ author: { login }, body, createdAt: "2026-11-11T10:00:00Z" });
 const issue = (comments: any[]) => ({ number: 7, title: "T", body: "B", url: "u", labels: [], comments });
+
+// ---------- Live-Server aus dem Runner (Ticket #8) ----------
+
+/** Minimale Quelle; die Tests prüfen den Start, nicht den Collector. */
+const emptySource = (): LiveSource => ({
+  overview(now: Date) {
+    return {
+      now: now.toISOString(),
+      runner: { lastTickAt: null, pollSeconds: 60, maxParallel: 1, usedSlots: 0, freeSlots: 1 },
+      jobs: [],
+      recent: [],
+    };
+  },
+});
+
+async function closeServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve, reject) =>
+    server.close((err) => (err ? reject(err) : resolve())),
+  );
+}
+
+test("loadConfig liefert sichere Live-Defaults", () => {
+  const path = join(tmp(), "config.json");
+  writeFileSync(path, "{}");
+  assert.deepEqual(loadConfig(path).live, { ...LIVE_DEFAULTS });
+});
+
+test("loadConfig merged Teil-Overrides in die Live-Defaults", () => {
+  const path = join(tmp(), "config.json");
+  writeFileSync(path, JSON.stringify({ live: { enabled: true, port: 7400, password: "geheim" } }));
+  assert.deepEqual(loadConfig(path).live, {
+    ...LIVE_DEFAULTS,
+    enabled: true,
+    port: 7400,
+    password: "geheim",
+  });
+});
+
+test("startLiveSafe startet ohne live.enabled keinen Server", async () => {
+  let calls = 0;
+  const server = await startLiveSafe(
+    cfg({ live: { ...LIVE_DEFAULTS } }),
+    emptySource(),
+    async (): Promise<Server> => {
+      calls++;
+      throw new Error("Der Starter darf nicht aufgerufen werden");
+    },
+  );
+  assert.equal(server, null);
+  assert.equal(calls, 0, "ohne live.enabled wird kein Port geöffnet");
+});
+
+test("startLiveSafe bindet mit live.enabled an 127.0.0.1 und den konfigurierten Port", async () => {
+  const server = await startLiveSafe(
+    cfg({ live: { ...LIVE_DEFAULTS, enabled: true, port: 0 } }),
+    emptySource(),
+  );
+  assert.ok(server, "der Server wurde gestartet");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === "object", "der Server hat eine TCP-Adresse");
+    assert.equal(address.address, "127.0.0.1");
+    assert.ok(address.port > 0);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test("startLiveSafe fängt einen Startfehler ab, protokolliert ihn und beendet den Runner nicht", async () => {
+  const events: string[] = [];
+  const original = console.log;
+  console.log = (message?: unknown) => { events.push(String(message)); };
+  try {
+    const server = await startLiveSafe(
+      cfg({ live: { ...LIVE_DEFAULTS, enabled: true } }),
+      emptySource(),
+      async (): Promise<Server> => { throw new Error("Port belegt"); },
+    );
+    assert.equal(server, null);
+  } finally {
+    console.log = original;
+  }
+  const logged = events.find((entry) => entry.includes('"event":"live:error"'));
+  assert.ok(logged, "der Startfehler wird als live:error protokolliert");
+  assert.ok(logged.includes("Port belegt"));
+});
 
 // ---------- Dateien aus dem Job-Ordner ----------
 
@@ -106,6 +195,89 @@ test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
   const plain = caddyConfig(cfg({ preview: { host: "1.2.3.4", password: "x" } }), [1], "HASH");
   assert.ok(plain.includes("auto_https off"));
   assert.ok(plain.includes(":4001 {"));
+});
+
+// ---------- Caddy: Live-Route (Ticket #9) ----------
+
+const PREVIEW_HASH = "$2a$14$previewHASH0123456789abcdefghijklmnopqrstuv";
+const LIVE_HASH = "$2a$14$liveHASH0123456789abcdefghijklmnopqrstuvwxyz";
+
+const liveCfg = (extra: Partial<Config> = {}): Config => cfg({
+  preview: { host: "1.2.3.4", domain: "factory.example.com", password: "preview-geheim" },
+  live: { ...LIVE_DEFAULTS, enabled: true, port: 7350, password: "live-geheim" },
+  ...extra,
+});
+
+test("Caddy: aktiver Live-Leitstand ergänzt eine geschützte Route handle_path /live/*", () => {
+  const out = caddyConfig(liveCfg(), [1], PREVIEW_HASH, LIVE_HASH);
+  assert.ok(out.includes("route {"), "die Live-Routen liegen in einem route-Block");
+  assert.ok(out.includes("redir /live /live/ 308"), "/live leitet ohne Schrägstrich auf /live/ um");
+  assert.ok(out.includes("handle_path /live/*"), "der Live-Pfad wird weitergeleitet");
+  assert.ok(out.includes("reverse_proxy 127.0.0.1:7350"), "Ziel ist der lokale Live-Server");
+  assert.ok(out.includes(`factory ${LIVE_HASH}`), "die Live-Route hat eine eigene Basic Auth mit dem Live-Hash");
+});
+
+test("Caddy: Live-Routen greifen vor dem respond-Fallback", () => {
+  const out = caddyConfig(liveCfg(), [1], PREVIEW_HASH, LIVE_HASH);
+  const fallback = out.indexOf('respond "Software Factory');
+  assert.ok(fallback >= 0, "der respond-Fallback bleibt erhalten");
+  assert.ok(out.indexOf("redir /live /live/ 308") < fallback);
+  assert.ok(out.indexOf("handle_path /live/*") < fallback);
+});
+
+test("Caddy: Live-Hash und Preview-Hash bleiben getrennt", () => {
+  const out = caddyConfig(liveCfg(), [1], PREVIEW_HASH, LIVE_HASH);
+  assert.notEqual(PREVIEW_HASH, LIVE_HASH);
+  assert.ok(out.includes(`factory ${PREVIEW_HASH}`), "der Preview-Block nutzt den Preview-Hash");
+  assert.ok(out.includes(`factory ${LIVE_HASH}`), "die Live-Route nutzt den Live-Hash");
+});
+
+test("Caddy: ohne live.enabled, ohne Passwort oder ohne Domain entsteht keine Live-Route", () => {
+  const disabled = caddyConfig(liveCfg({ live: { ...LIVE_DEFAULTS, enabled: false, password: "live-geheim" } }), [1], PREVIEW_HASH, LIVE_HASH);
+  const noPassword = caddyConfig(liveCfg({ live: { ...LIVE_DEFAULTS, enabled: true, port: 7350, password: "" } }), [1], PREVIEW_HASH, LIVE_HASH);
+  const noDomain = caddyConfig(cfg({
+    preview: { host: "1.2.3.4", password: "preview-geheim" },
+    live: { ...LIVE_DEFAULTS, enabled: true, password: "live-geheim" },
+  }), [1], PREVIEW_HASH, LIVE_HASH);
+  for (const [name, out] of [["ohne enabled", disabled], ["ohne Passwort", noPassword], ["ohne Domain", noDomain]] as const) {
+    assert.ok(!out.includes("/live"), `${name}: keine Live-Route`);
+    assert.ok(!out.includes(LIVE_HASH), `${name}: kein Live-Hash`);
+  }
+});
+
+test("bcryptHash cached pro Passwort und rechnet nach einer Passwortänderung neu", async () => {
+  const calls: string[] = [];
+  const fakeRun = async (args: string[]): Promise<string> => {
+    calls.push(args.join(" "));
+    return `  HASH(${args[args.length - 1]})  \n`;
+  };
+
+  const first = await bcryptHash("preview-alt", fakeRun);
+  assert.equal(first, "HASH(preview-alt)");
+  assert.equal(await bcryptHash("preview-alt", fakeRun), first);
+  assert.equal(calls.length, 1, "dasselbe Passwort nutzt den Cache");
+
+  const live = await bcryptHash("live-eigen", fakeRun);
+  assert.equal(live, "HASH(live-eigen)");
+  assert.equal(calls.length, 2, "ein anderes Passwort bekommt einen eigenen Hash");
+
+  const changed = await bcryptHash("preview-neu", fakeRun);
+  assert.equal(changed, "HASH(preview-neu)");
+  assert.equal(calls.length, 3, "eine Passwortänderung rechnet neu");
+  assert.notEqual(changed, first);
+});
+
+test("Caddy: Aufruf mit drei Argumenten enthält keine Live-Route (alter Vertrag)", () => {
+  const out = caddyConfig(liveCfg(), [1], PREVIEW_HASH);
+  assert.ok(!out.includes("/live"));
+  assert.ok(!out.includes("route {"));
+  assert.ok(out.includes('factory.example.com {\n  respond "Software Factory: Vorschauen laufen auf eigenen Ports." 200\n}'));
+});
+
+test("Caddy: Preview-Blöcke und Ports bleiben mit Live-Route unverändert", () => {
+  const withLive = caddyConfig(liveCfg(), [1, 2], PREVIEW_HASH, LIVE_HASH);
+  assert.ok(withLive.includes(`factory.example.com:4001 {\n  basic_auth {\n    factory ${PREVIEW_HASH}\n  }\n  reverse_proxy 127.0.0.1:5001\n}`));
+  assert.ok(withLive.includes(`factory.example.com:4002 {\n  basic_auth {\n    factory ${PREVIEW_HASH}\n  }\n  reverse_proxy 127.0.0.1:5002\n}`));
 });
 
 // ---------- factory-verify ----------
@@ -227,4 +399,20 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
     startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
+});
+
+test("Metrik-Eintrag enthält den PR-Link, sonst null", async () => {
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
+  const withPr = await finishRun("build", {
+    "status.json": '{"status":"accepting","pr":"https://x/pull/1"}',
+    "verify.json": verify,
+    "claude.jsonl": result(),
+  });
+  assert.equal(withPr.metric.pr, "https://x/pull/1");
+
+  const withoutPr = await finishRun("check", {
+    "status.json": '{"status":"approved"}',
+    "claude.jsonl": result(),
+  });
+  assert.equal(withoutPr.metric.pr, null);
 });

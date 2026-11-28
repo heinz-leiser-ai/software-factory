@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"demo-7","timestamp":"2026-11-28T15:36:20Z"}
+{"type":"assistant","session_id":"demo-7","timestamp":"2026-11-28T15:37:05Z","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"docs/spec.md"}}]}}
+{"type":"assistant","session_id":"demo-7","timestamp":"2026-11-28T15:37:40Z","message":{"content":[{"type":"tool_use","name":"Glob","input":{"pattern":"**/*.ts"}}]}}
+{"type":"assistant","session_id":"demo-7","timestamp":"2026-11-28T15:38:10Z","message":{"content":[{"type":"tool_use","name":"Grep","input":{"pattern":"acceptance"}}]}}
+{"type":"assistant","session_id":"demo-7","timestamp":"2026-11-28T15:38:50Z","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"docs/spec.md"}}]}}
