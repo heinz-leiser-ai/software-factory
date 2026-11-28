@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 // Demo-Einstieg für den Live-Leitstand.
 // Startet den echten Server aus live.ts mit Fixture-Daten; kein Docker, keine Job-Ordner.
-// Alle Zeitstempel werden relativ zur echten Uhr verschoben, damit die Ansicht aktuell wirkt.
+// Die Fixture-Zeit entspricht dem Start der Demo; alle Zeitstempel werden einmalig
+// auf diesen Anker verschoben, damit Laufzeit und Event-Alter mit der Wanduhr laufen.
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { buildLogResponse, computeSlots, readLiveFileInfo, startLiveServer } from "./live.ts";
+import {
+  buildLogResponse,
+  computeSlots,
+  healthOf,
+  readLiveFileInfo,
+  startLiveServer,
+} from "./live.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/overview.json", import.meta.url), "utf8"),
@@ -23,8 +30,16 @@ function shift(iso, offsetMs) {
   return new Date(Date.parse(iso) + offsetMs).toISOString();
 }
 
-function buildOverview(base, now) {
-  const offsetMs = now.getTime() - Date.parse(base.now);
+/**
+ * Baut die Übersicht aus der Fixture. Der Offset zwischen Fixture-Zeit und
+ * echter Zeit wird einmalig aus dem Start der Demo berechnet, nicht pro Anfrage
+ * aus `now`: sonst würden start- und Event-Zeitpunkte mitwandern und Laufzeit
+ * wie Event-Alter blieben für immer stehen.
+ */
+function buildOverview(base, now, demoStart) {
+  const offsetMs = demoStart.getTime() - Date.parse(base.now);
+  // Der Runner tickt weiter; «letzter Tick» bleibt deshalb immer gleich alt.
+  const tickOffsetMs = now.getTime() - Date.parse(base.now);
 
   const jobs = base.jobs.map((job) => {
     const startedAt = shift(job.startedAt, offsetMs);
@@ -43,6 +58,13 @@ function buildOverview(base, now) {
       lastEventAgeSec: lastEventAt
         ? Math.max(0, Math.round((now.getTime() - Date.parse(lastEventAt)) / 1000))
         : (job.lastEventAgeSec ?? null),
+      // Wie im Collector pro Anfrage aus dem Event-Alter abgeleitet, damit die
+      // Karte nicht «ok» zeigt, während das Event-Alter längst «stale» ist.
+      health: healthOf({
+        running: job.container?.running === true,
+        lastEventAt,
+        now: now.getTime(),
+      }),
     };
   });
 
@@ -65,7 +87,7 @@ function buildOverview(base, now) {
     demo: true,
     runner: {
       ...base.runner,
-      lastTickAt: shift(base.runner.lastTickAt, offsetMs),
+      lastTickAt: shift(base.runner.lastTickAt, tickOffsetMs),
       usedSlots,
       freeSlots,
     },
@@ -78,16 +100,20 @@ function buildOverview(base, now) {
  * Fixture-Quelle für den Demo-Modus. Details und Logs kommen ausschliesslich aus
  * den fest eingebauten IDs unter live/fixtures/jobs/; kein Pfad aus der Anfrage.
  */
-export function createDemoSource(base = fixture) {
+export function createDemoSource(base = fixture, demoStartMs = Date.now()) {
   const knownIds = new Set(base.jobs.map((job) => job.id));
+  // Einmalig festgehalten: die Fixture-Zeit entspricht der Uhrzeit beim Start der
+  // Demo. Alle Zeitstempel werden mit demselben festen Offset verschoben, damit
+  // Laufzeit und Event-Alter mit der Wanduhr weiterlaufen.
+  const demoStart = new Date(demoStartMs);
 
   function overview(now) {
-    return buildOverview(base, now);
+    return buildOverview(base, now, demoStart);
   }
 
   function job(id, now) {
     if (typeof id !== "string" || !knownIds.has(id)) return null;
-    return buildOverview(base, now).jobs.find((entry) => entry.id === id) ?? null;
+    return overview(now).jobs.find((entry) => entry.id === id) ?? null;
   }
 
   function log(id, tail) {

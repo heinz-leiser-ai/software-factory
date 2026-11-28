@@ -1435,6 +1435,124 @@ test("Fixtures zeigen alle vier Phasen und «zuletzt fertig» der letzten 60 Min
   );
 });
 
+// ---------- Demo-Zeit läuft mit der Wanduhr (Abnahme-Befunde B-1, B-2) ----------
+
+/** Fester Demo-Start, damit die Zeittests deterministisch bleiben. */
+const DEMO_ANCHOR = Date.parse("2026-11-28T15:42:00Z");
+
+function demoSourceAt(demoStartMs = DEMO_ANCHOR) {
+  return createDemoSource(fixture, demoStartMs);
+}
+
+test("Demo-Laufzeit und Event-Alter wachsen mit der Wanduhr", async () => {
+  const source = demoSourceAt();
+
+  const first = (await source.overview(new Date(DEMO_ANCHOR))).jobs.find(
+    (job) => job.health === "ok" && job.lastEventAt !== null,
+  );
+  assert.ok(first, "die Fixture hat einen laufenden Job mit Events");
+  const later = (await source.overview(new Date(DEMO_ANCHOR + 6000))).jobs.find(
+    (job) => job.id === first.id,
+  );
+  assert.ok(later, "derselbe Job ist auch sechs Sekunden später da");
+
+  assert.equal(later.elapsedSec, first.elapsedSec + 6, "die Laufzeit zählt weiter");
+  assert.equal(
+    later.lastEventAgeSec,
+    (first.lastEventAgeSec ?? 0) + 6,
+    "das Event-Alter wächst",
+  );
+  assert.equal(
+    Date.parse(later.lastEventAt ?? ""),
+    Date.parse(first.lastEventAt ?? ""),
+    "der Event-Zeitpunkt bleibt fest und rutscht nicht pro Anfrage mit",
+  );
+  assert.equal(later.activity?.at, first.activity?.at, "auch die Tool-Aktivität bleibt fest");
+  assert.equal(
+    Date.parse(later.startedAt ?? ""),
+    Date.parse(first.startedAt ?? ""),
+    "der Startzeitpunkt bleibt fest",
+  );
+});
+
+test("Demo-Zeitpunkte hängen am Start der Demo, nicht an der Anfrage", async () => {
+  const at = new Date(DEMO_ANCHOR + 60_000);
+  const overview = await demoSourceAt().overview(at);
+
+  assert.equal(overview.now, at.toISOString(), "«jetzt» ist die echte Anfragezeit");
+  const job = overview.jobs[0];
+  assert.equal(
+    Date.parse(job.startedAt ?? ""),
+    at.getTime() - job.elapsedSec * 1000,
+    "startedAt bleibt fest, während elapsedSec gegen die Anfragezeit läuft",
+  );
+  const newest = overview.recent[0];
+  assert.ok(newest, "«zuletzt fertig» ist gefüllt");
+  assert.equal(
+    Date.parse(newest.finishedAt ?? ""),
+    Date.parse(fixture.recent[0].finishedAt ?? "") + (DEMO_ANCHOR - Date.parse(fixture.now)),
+    "«zuletzt fertig» wird mit demselben festen Start verschoben",
+  );
+  assert.ok(
+    at.getTime() - Date.parse(overview.runner.lastTickAt ?? "") < 60_000,
+    "«letzter Tick» bleibt frisch, weil der Runner weiter tickt",
+  );
+});
+
+test("Demo-Gesundheit folgt dem Event-Alter wie im Collector", async () => {
+  const source = demoSourceAt();
+  const start = await source.overview(new Date(DEMO_ANCHOR));
+  const okJob = start.jobs.find((job) => job.health === "ok");
+  const quietJob = start.jobs.find((job) => job.health === "quiet");
+  const staleJob = start.jobs.find((job) => job.health === "stale");
+  assert.ok(okJob && quietJob && staleJob, "die Demo zeigt ok, quiet und stale");
+
+  const afterThreeMinutes = await source.overview(new Date(DEMO_ANCHOR + 3 * 60_000));
+  assert.equal(
+    afterThreeMinutes.jobs.find((job) => job.id === okJob.id)?.health,
+    "quiet",
+    "«ok» wird nach zwei Minuten ruhig",
+  );
+
+  const afterElevenMinutes = await source.overview(new Date(DEMO_ANCHOR + 11 * 60_000));
+  assert.equal(
+    afterElevenMinutes.jobs.find((job) => job.id === quietJob.id)?.health,
+    "stale",
+    "«quiet» wird nach zehn Minuten veraltet",
+  );
+  assert.equal(
+    afterElevenMinutes.jobs.find((job) => job.id === "sf-improve")?.health,
+    "no-events",
+    "ohne Events bleibt der Zustand no-events",
+  );
+});
+
+test("Demo-Daten enthalten einen laufenden Job ohne Events (no-events)", async () => {
+  const improve = fixture.jobs.find((job) => job.mode === "improve");
+  assert.ok(improve, "die Fixture hat einen Verbesserungslauf");
+  assert.equal(improve.lastEventAt, null);
+  assert.equal(improve.activity, null);
+  assert.equal(improve.lastLog, null);
+  assert.equal(improve.lastEventAgeSec, null);
+  assert.equal(improve.health, "no-events");
+
+  const overview = await demoSourceAt().overview(new Date(DEMO_ANCHOR));
+  const view = overview.jobs.find((job) => job.id === improve.id);
+  assert.ok(view, "der Verbesserungslauf ist in der Übersicht");
+  assert.equal(view.health, "no-events", "die Übersicht zeigt den Job ohne Events");
+  assert.equal(view.lastEventAt, null);
+  assert.equal(view.activity, null);
+  assert.equal(view.lastLog, null);
+  assert.equal(view.status, null, "wie im Collector: kein Status ohne Job-Ordner");
+  assert.equal(view.step, null, "wie im Collector: kein Schritt ohne Job-Ordner");
+  for (const health of ["ok", "quiet", "stale", "no-events"]) {
+    assert.ok(
+      overview.jobs.some((job) => job.health === health),
+      `die Demo zeigt den Zustand ${health}`,
+    );
+  }
+});
+
 test("Oberfläche enthält Phasenfilter und die Kopfzeilen-Felder", async () => {
   await withDemoServer(async (base) => {
     const html = await (await fetch(`${base}/`)).text();
