@@ -11,8 +11,8 @@
     {
       "id": "sf-demo-factory-live-1",
       "repo": "heinz-leiser-ai/software-factory",
-      "issue": 1,
-      "issueUrl": "https://github.com/heinz-leiser-ai/software-factory/issues/1",
+      "issue": 2,
+      "issueUrl": "https://github.com/heinz-leiser-ai/software-factory/issues/2",
       "phase": "build",
       "mode": "new",
       "status": "working",
