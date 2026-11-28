@@ -7,7 +7,12 @@ import {
   appendFileSync, closeSync, constants, existsSync, fchownSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
+import type { Server } from "node:http";
 import { join } from "node:path";
+import {
+  createDockerSource, LIVE_DEFAULTS, startLiveServer,
+  type LiveConfig, type LiveSource,
+} from "../live/live.ts";
 
 export type Config = {
   repos: string[];
@@ -32,6 +37,8 @@ export type Config = {
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */
   preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
+  /** Live-Leitstand auf 127.0.0.1. Standardmässig aus; ohne `enabled` wird kein Port geöffnet. */
+  live?: LiveConfig;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -64,6 +71,8 @@ const LEGACY: Record<string, string> = {
 let CONTAINER_UID = 1001; // Nutzer im Job-Image, wird beim Start aus dem Image gelesen
 /** GitHub-Login, unter dem die Factory kommentiert. Nur Marker dieses Logins zählen als Factory-Zustand. */
 let FACTORY_LOGIN = "";
+/** Zeitpunkt des letzten abgeschlossenen Ticks; der Live-Leitstand liest ihn. */
+let lastTickAt: string | null = null;
 export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
 
 function log(event: string, data: Record<string, unknown> = {}) {
@@ -76,7 +85,29 @@ export function loadConfig(path = CONFIG_PATH): Config {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ...c,
+    // Sichere Standardwerte, auch wenn die Config nur einzelne Live-Felder setzt
+    live: { ...LIVE_DEFAULTS, ...c.live },
   };
+}
+
+/**
+ * Startet den Live-Server nur bei `live.enabled`, bindet ausschliesslich
+ * 127.0.0.1 und fängt Startfehler ab. Ein Fehler beendet den Runner nicht.
+ */
+export async function startLiveSafe(
+  cfg: Config,
+  source: LiveSource,
+  start: typeof startLiveServer = startLiveServer,
+): Promise<Server | null> {
+  if (!cfg.live?.enabled) return null;
+  try {
+    const server = await start({ host: "127.0.0.1", port: cfg.live.port, source });
+    log("live:started", { url: `http://127.0.0.1:${cfg.live.port}` });
+    return server;
+  } catch (e) {
+    log("live:error", { error: String(e) });
+    return null;
+  }
 }
 
 async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
@@ -805,6 +836,18 @@ async function main() {
   CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
   await initBoard(cfg);
+  // Live-Leitstand einmal starten; ein Startfehler wird protokolliert und beendet den Runner nicht
+  await startLiveSafe(cfg, createDockerSource({
+    dataDir: cfg.dataDir,
+    repos: cfg.repos,
+    factoryRepo: cfg.factoryRepo,
+    maxParallel: cfg.maxParallel,
+    pollSeconds: cfg.pollSeconds,
+    docker,
+    staleAfterSeconds: cfg.live?.staleAfterSeconds,
+    quietAfterSeconds: cfg.live?.quietAfterSeconds,
+    lastTickAt: () => lastTickAt,
+  }));
   log("runner:started", {
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
@@ -814,6 +857,7 @@ async function main() {
     try {
       cfg = loadConfig();
       await tick(cfg);
+      lastTickAt = new Date().toISOString();
     } catch (e) {
       log("tick:error", { error: String(e) });
     }
