@@ -1,0 +1,35 @@
+{
+  "now": "2026-11-28T15:42:00Z",
+  "runner": {
+    "lastTickAt": "2026-11-28T15:41:52Z",
+    "pollSeconds": 60,
+    "maxParallel": 2,
+    "usedSlots": 1,
+    "freeSlots": 1
+  },
+  "jobs": [
+    {
+      "id": "sf-demo-factory-live-1",
+      "repo": "heinz-leiser-ai/software-factory",
+      "issue": 1,
+      "issueUrl": "https://github.com/heinz-leiser-ai/software-factory/issues/1",
+      "phase": "build",
+      "mode": "new",
+      "status": "working",
+      "step": "implementing",
+      "startedAt": "2026-11-28T15:12:03Z",
+      "elapsedSec": 1797,
+      "activity": {
+        "tool": "Edit",
+        "detail": "live/live.ts",
+        "at": "2026-11-28T15:41:55Z"
+      },
+      "lastLog": "Edit live/live.ts",
+      "lastEventAt": "2026-11-28T15:41:55Z",
+      "health": "ok",
+      "pr": null,
+      "summary": null
+    }
+  ],
+  "recent": []
+}
