@@ -3,7 +3,7 @@
   "dev": "node live/demo.mjs",
   "preview": "node live/demo.mjs",
   "checks": {
-    "test": "node --test runner/main.test.ts",
+    "test": "node --test runner/main.test.ts live/live.test.ts",
     "demo": "node --check live/demo.mjs"
   }
 }

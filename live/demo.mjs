@@ -1,44 +1,63 @@
 #!/usr/bin/env node
 // Demo-Einstieg für den Live-Leitstand.
-// Läuft ohne Docker und ohne echte Job-Ordner; dient Vorschau und Abnahme.
-// Die echte Ansicht wird später aus dem Runner heraus gestartet und nutzt dieselbe UI.
-import { createServer } from "node:http";
+// Startet den echten Server aus live.ts mit Fixture-Daten; kein Docker, keine Job-Ordner.
+// Alle Zeitstempel werden relativ zur echten Uhr verschoben, damit die Ansicht aktuell wirkt.
+
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { startLiveServer } from "./live.ts";
 
-const here = dirname(fileURLToPath(import.meta.url));
+const fixture = JSON.parse(
+  readFileSync(new URL("./fixtures/overview.json", import.meta.url), "utf8"),
+);
+
+function shift(iso, offsetMs) {
+  if (typeof iso !== "string" || Number.isNaN(Date.parse(iso))) return iso;
+  return new Date(Date.parse(iso) + offsetMs).toISOString();
+}
+
+function overview(now) {
+  const offsetMs = now.getTime() - Date.parse(fixture.now);
+
+  const jobs = fixture.jobs.map((job) => {
+    const startedAt = shift(job.startedAt, offsetMs);
+    const elapsedSec = startedAt
+      ? Math.max(0, Math.round((now.getTime() - Date.parse(startedAt)) / 1000))
+      : job.elapsedSec;
+    const lastEventAt = shift(job.lastEventAt, offsetMs);
+    return {
+      ...job,
+      startedAt,
+      elapsedSec,
+      activity: job.activity
+        ? { ...job.activity, at: shift(job.activity.at, offsetMs) }
+        : null,
+      lastEventAt,
+      lastEventAgeSec: lastEventAt
+        ? Math.max(0, Math.round((now.getTime() - Date.parse(lastEventAt)) / 1000))
+        : (job.lastEventAgeSec ?? null),
+    };
+  });
+
+  const recent = fixture.recent.map((entry) => ({
+    ...entry,
+    finishedAt: shift(entry.finishedAt, offsetMs),
+  }));
+
+  return {
+    now: now.toISOString(),
+    demo: true,
+    runner: {
+      ...fixture.runner,
+      lastTickAt: shift(fixture.runner.lastTickAt, offsetMs),
+    },
+    jobs,
+    recent,
+  };
+}
+
+const source = { overview };
+const host = "0.0.0.0";
 const port = Number(process.env.PORT ?? 3000);
-const host = process.env.HOST ?? "0.0.0.0";
 
-const overview = JSON.parse(readFileSync(join(here, "fixtures", "overview.json"), "utf8"));
-const html = readFileSync(join(here, "ui", "index.html"), "utf8");
-
-const server = createServer((req, res) => {
-  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-
-  if (url.pathname === "/api/overview") {
-    res.writeHead(200, {
-      "content-type": "application/json; charset=utf-8",
-      "cache-control": "no-store",
-    });
-    res.end(JSON.stringify(overview));
-    return;
-  }
-
-  if (url.pathname === "/" || url.pathname === "/index.html") {
-    res.writeHead(200, {
-      "content-type": "text/html; charset=utf-8",
-      "cache-control": "no-store",
-    });
-    res.end(html);
-    return;
-  }
-
-  res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
-  res.end("Nicht gefunden");
-});
-
-server.listen(port, host, () => {
-  console.log(`[live-demo] http://${host}:${port}`);
-});
+await startLiveServer({ host, port, source, demo: true });
+console.log(`[live-demo] http://${host}:${port} (Demo-Modus, ${fixture.jobs.length} Beispiel-Jobs)`);

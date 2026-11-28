@@ -12,10 +12,17 @@
         --text: #1a1d21;
         --muted: #5f6b76;
         --border: #dde2e7;
-        --accent: #b45309;
-        --accent-soft: #fef3c7;
         --ok: #15803d;
         --warn: #b45309;
+        --danger: #b91c1c;
+        --check: #1d4ed8;
+        --check-soft: #dbeafe;
+        --build: #b45309;
+        --build-soft: #fef3c7;
+        --accept: #6d28d9;
+        --accept-soft: #ede9fe;
+        --improve: #4b5563;
+        --improve-soft: #e5e7eb;
         --shadow: 0 1px 2px rgb(15 23 42 / 6%), 0 8px 24px rgb(15 23 42 / 4%);
       }
       @media (prefers-color-scheme: dark) {
@@ -25,14 +32,22 @@
           --text: #e8edf2;
           --muted: #9aa7b4;
           --border: #2a323c;
-          --accent: #f59e0b;
-          --accent-soft: #3a2a0a;
           --ok: #4ade80;
           --warn: #fbbf24;
+          --danger: #f87171;
+          --check: #93c5fd;
+          --check-soft: #172554;
+          --build: #fbbf24;
+          --build-soft: #3a2a0a;
+          --accept: #c4b5fd;
+          --accept-soft: #2e1065;
+          --improve: #9ca3af;
+          --improve-soft: #1f2937;
           --shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 8px 24px rgb(0 0 0 / 24%);
         }
       }
       * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
       body {
         margin: 0;
         background: var(--bg);
@@ -41,151 +56,316 @@
       }
       main { max-width: 1040px; margin: 0 auto; padding: 24px 20px 48px; }
       header {
-        display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px;
+        display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 12px;
         padding-bottom: 16px; border-bottom: 1px solid var(--border);
       }
       h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
-      .dot { width: 8px; height: 8px; border-radius: 999px; background: var(--ok); display: inline-block; }
+      .dot {
+        width: 8px; height: 8px; border-radius: 999px; background: var(--ok);
+        display: inline-block; flex: none;
+      }
+      .dot.offline { background: var(--danger); }
       .summary { color: var(--muted); font-variant-numeric: tabular-nums; }
       .demo {
-        margin-left: auto; font-size: 12px; font-weight: 600; color: var(--accent);
-        background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+        margin-left: auto; font-size: 12px; font-weight: 600; color: var(--build);
+        background: var(--build-soft); border: 1px solid color-mix(in srgb, var(--build) 30%, transparent);
         padding: 3px 9px; border-radius: 999px;
       }
-      .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
-      .filter {
-        border: 1px solid var(--border); background: var(--panel); color: var(--muted);
-        padding: 5px 11px; border-radius: 999px; font: inherit; font-size: 13px; cursor: default;
-      }
-      .filter[aria-pressed="true"] { color: var(--text); border-color: var(--text); }
-      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-top: 20px; }
       .card {
-        background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-        padding: 16px; box-shadow: var(--shadow);
+        min-width: 0; background: var(--panel); border: 1px solid var(--border);
+        border-radius: 12px; padding: 16px; box-shadow: var(--shadow);
       }
-      .card-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
-      .repo { font-weight: 650; font-size: 14px; }
+      .card-head { display: flex; justify-content: space-between; gap: 10px; align-items: flex-start; }
+      .repo { font-weight: 650; font-size: 14px; overflow-wrap: anywhere; }
       .phase {
-        font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
-        color: var(--accent); background: var(--accent-soft); padding: 3px 8px; border-radius: 999px;
+        flex: none; font-size: 11px; font-weight: 700; letter-spacing: 0.04em;
+        text-transform: uppercase; padding: 3px 8px; border-radius: 999px;
+        color: var(--improve); background: var(--improve-soft);
       }
-      .status { margin-top: 2px; color: var(--muted); font-size: 13px; }
+      .phase-check { color: var(--check); background: var(--check-soft); }
+      .phase-build { color: var(--build); background: var(--build-soft); }
+      .phase-accept { color: var(--accept); background: var(--accept-soft); }
+      .phase-improve { color: var(--improve); background: var(--improve-soft); }
+      .status { margin-top: 4px; color: var(--muted); font-size: 13px; }
       .elapsed { font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 600; margin: 12px 0 2px; }
       .activity {
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
         background: color-mix(in srgb, var(--border) 35%, transparent);
         padding: 8px 10px; border-radius: 8px; overflow-wrap: anywhere;
       }
-      .meta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 12px; }
-      .health { display: inline-flex; align-items: center; gap: 5px; }
-      .health.ok { color: var(--ok); }
-      .health.quiet, .health.stale { color: var(--warn); }
-      .links { display: flex; gap: 14px; margin-top: 14px; font-size: 13px; }
+      .note { margin: 8px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+      .meta { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 10px; color: var(--muted); font-size: 12px; }
+      .health { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+      .health .dot { width: 7px; height: 7px; background: currentColor; }
+      .health-ok { color: var(--ok); }
+      .health-quiet, .health-stale { color: var(--warn); }
+      .health-no-events, .health-exited, .health-unknown { color: var(--muted); }
+      .links { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 14px; font-size: 13px; }
       .links a { color: inherit; text-underline-offset: 3px; }
-      h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 28px 0 10px; }
+      .links a:focus-visible, .recent a:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+      .log-link { color: var(--muted); text-decoration: none; border-bottom: 1px dotted currentColor; }
+      h2 {
+        font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em;
+        color: var(--muted); margin: 30px 0 8px;
+      }
+      .recent { list-style: none; margin: 0; padding: 0; }
+      .recent-item {
+        display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px;
+        padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 13px;
+      }
+      .recent-main { font-weight: 600; overflow-wrap: anywhere; }
+      .recent-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+      .recent a { color: inherit; text-underline-offset: 3px; }
       .empty { color: var(--muted); font-size: 13px; border: 1px dashed var(--border); border-radius: 10px; padding: 18px; }
       footer { margin-top: 32px; color: var(--muted); font-size: 12px; }
       @media (max-width: 480px) {
         main { padding: 16px 14px 32px; }
         .elapsed { font-size: 20px; }
+        .demo { margin-left: 0; }
       }
     </style>
   </head>
   <body>
     <main>
       <header>
-        <h1><span class="dot"></span> Factory Live</h1>
+        <h1><span class="dot" id="live-dot"></span> Factory Live</h1>
         <span class="summary" id="summary">Lade …</span>
-        <span class="demo">Demo-Modus</span>
+        <span class="demo" id="demo-badge" hidden>Demo-Modus</span>
       </header>
 
-      <div class="toolbar" aria-label="Filter">
-        <button class="filter" aria-pressed="true">Alle</button>
-        <button class="filter" aria-pressed="false">Prüfung</button>
-        <button class="filter" aria-pressed="false">Entwicklung</button>
-        <button class="filter" aria-pressed="false">Abnahme</button>
-      </div>
-
-      <section class="grid" id="jobs" aria-live="polite"></section>
+      <section class="grid" id="jobs" aria-live="polite" aria-busy="true"></section>
+      <p class="empty" id="empty" hidden>Keine laufenden Jobs.</p>
 
       <h2>Zuletzt fertig</h2>
-      <div class="empty" id="recent">Noch nichts in den letzten 60 Minuten.</div>
+      <ul class="recent" id="recent"><li class="empty">Lade …</li></ul>
 
       <footer>
-        Platzhalter für den Live-Leitstand. Die echte Ansicht entsteht über die Factory;
-        diese Seite zeigt bereits die geplante Kartenform mit Beispieldaten.
+        Read-only-Ansicht der laufenden Factory-Jobs. Die Seite fragt die Übersicht alle zwei
+        Sekunden neu ab; Logs werden in einem späteren Schritt ergänzt.
       </footer>
     </main>
 
     <script type="module">
-      const phaseLabel = { check: "Prüfung", build: "Entwicklung", accept: "Abnahme", improve: "Verbesserung" };
-      const statusLabel = { working: "In Arbeit", question: "Rückfrage", approved: "Freigegeben", built: "Gebaut", accepted: "Angenommen", failed: "Fehlgeschlagen" };
-      const stepLabel = { checking: "Prüfung", architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests", accepting: "Abnahme" };
-
-      const fmtElapsed = (sec) => {
-        const s = Math.max(0, Number(sec) || 0);
-        const h = Math.floor(s / 3600);
-        const m = Math.floor((s % 3600) / 60);
-        const r = s % 60;
-        return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+      const phaseLabel = {
+        check: "Prüfung",
+        build: "Entwicklung",
+        accept: "Abnahme",
+        improve: "Verbesserung",
+      };
+      const statusLabel = {
+        working: "In Arbeit",
+        question: "Rückfrage",
+        approved: "Freigegeben",
+        built: "Gebaut",
+        accepting: "Bereit zur Abnahme",
+        accepted: "Angenommen",
+        review: "Abnahme",
+        unresolved: "Offene Punkte",
+        failed: "Fehlgeschlagen",
+      };
+      const stepLabel = {
+        checking: "Prüfung",
+        architecture: "Architektur",
+        implementing: "Umsetzung",
+        verifying: "Tests",
+        accepting: "Abnahme",
+        analyzing: "Analyse",
+      };
+      const healthLabel = {
+        ok: "OK",
+        quiet: "Ruhig",
+        stale: "Veraltet",
+        "no-events": "Keine Events",
+        exited: "Beendet",
       };
 
-      const ago = (iso) => {
-        if (!iso) return "—";
-        const sec = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
-        if (sec < 60) return `vor ${sec} s`;
-        if (sec < 3600) return `vor ${Math.round(sec / 60)} min`;
-        return `vor ${Math.round(sec / 3600)} h`;
-      };
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
 
-      const card = (job) => {
-        const el = document.createElement("article");
-        el.className = "card";
-        const phase = phaseLabel[job.phase] ?? job.phase;
-        const status = statusLabel[job.status] ?? job.status;
-        const step = stepLabel[job.step] ?? job.step;
-        const activity = job.activity?.tool ? `${job.activity.tool} ${job.activity.detail ?? ""}`.trim() : job.lastLog ?? "Noch keine Aktivität";
-        el.innerHTML = `
-          <div class="card-head">
-            <span class="repo">${job.repo}#${job.issue}</span>
-            <span class="phase">${phase}</span>
-          </div>
-          <div class="status">${status} · ${step}</div>
-          <div class="elapsed">${fmtElapsed(job.elapsedSec)}</div>
-          <div class="activity">${activity}</div>
-          <div class="meta">
-            <span class="health ${job.health}"><span class="dot"></span>${job.health}</span>
-            <span>${ago(job.lastEventAt)}</span>
-          </div>
-          <div class="links">
-            <a href="${job.issueUrl}" target="_blank" rel="noreferrer">Issue</a>
-            <a href="#" aria-disabled="true">Log</a>
-          </div>`;
-        return el;
-      };
+      function safeHref(value) {
+        return typeof value === "string" && /^https?:\/\//i.test(value) ? value : null;
+      }
 
-      const render = (data) => {
+      function link(label, href) {
+        const a = el("a", null, label);
+        a.href = href;
+        a.target = "_blank";
+        a.rel = "noreferrer noopener";
+        return a;
+      }
+
+      function phaseKey(phase) {
+        return Object.prototype.hasOwnProperty.call(phaseLabel, phase) ? phase : "other";
+      }
+
+      function fmtElapsed(value) {
+        const total = Math.max(0, Math.round(Number(value) || 0));
+        const hours = Math.floor(total / 3600);
+        const minutes = Math.floor((total % 3600) / 60);
+        const seconds = total % 60;
+        return hours > 0
+          ? `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`
+          : `${minutes}:${String(seconds).padStart(2, "0")}`;
+      }
+
+      function ago(iso) {
+        if (!iso) return null;
+        const ms = Date.parse(iso);
+        if (Number.isNaN(ms)) return null;
+        const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
+        if (seconds < 5) return "gerade eben";
+        if (seconds < 60) return `vor ${seconds} s`;
+        if (seconds < 3600) return `vor ${Math.round(seconds / 60)} min`;
+        if (seconds < 86400) return `vor ${Math.round(seconds / 3600)} h`;
+        return `vor ${Math.round(seconds / 86400)} d`;
+      }
+
+      function absoluteTime(iso) {
+        const ms = Date.parse(iso);
+        return Number.isNaN(ms)
+          ? ""
+          : new Date(ms).toLocaleString("de-CH", { dateStyle: "short", timeStyle: "medium" });
+      }
+
+      function card(job) {
+        const article = el("article", "card");
+
+        const head = el("div", "card-head");
+        head.append(el("span", "repo", `${job.repo}#${job.issue}`));
+        head.append(
+          el("span", `phase phase-${phaseKey(job.phase)}`, phaseLabel[job.phase] ?? job.phase),
+        );
+        article.append(head);
+
+        const status = [statusLabel[job.status] ?? job.status, stepLabel[job.step] ?? job.step]
+          .filter((part) => typeof part === "string" && part.length > 0)
+          .join(" · ");
+        article.append(el("div", "status", status || "Status unbekannt"));
+
+        article.append(el("div", "elapsed", fmtElapsed(job.elapsedSec)));
+
+        const activity =
+          job.activity && job.activity.tool
+            ? `${job.activity.tool}${job.activity.detail ? ` ${job.activity.detail}` : ""}`
+            : job.lastLog || "Noch keine Aktivität";
+        article.append(el("div", "activity", activity));
+
+        if (job.summary) {
+          article.append(el("p", "note", job.summary));
+        }
+
+        const meta = el("div", "meta");
+        const health = el(
+          "span",
+          `health health-${Object.prototype.hasOwnProperty.call(healthLabel, job.health) ? job.health : "unknown"}`,
+        );
+        const healthDot = el("span", "dot");
+        healthDot.setAttribute("aria-hidden", "true");
+        health.append(healthDot, document.createTextNode(healthLabel[job.health] ?? job.health));
+        meta.append(health);
+
+        const eventText = job.lastEventAt
+          ? `Letztes Event ${ago(job.lastEventAt)}`
+          : "Noch kein Event";
+        const event = el("span", "event", eventText);
+        if (job.lastEventAt) event.title = absoluteTime(job.lastEventAt);
+        meta.append(event);
+        article.append(meta);
+
+        const links = el("div", "links");
+        const issueUrl = safeHref(job.issueUrl);
+        if (issueUrl) links.append(link("Issue", issueUrl));
+        const prUrl = safeHref(job.pr);
+        if (prUrl) links.append(link("PR", prUrl));
+        const logLink = el("a", "log-link", "Log");
+        logLink.href = "#";
+        logLink.setAttribute("aria-disabled", "true");
+        logLink.title = "Log folgt in einem späteren Schritt";
+        logLink.addEventListener("click", (event) => event.preventDefault());
+        links.append(logLink);
+        article.append(links);
+
+        return article;
+      }
+
+      function recentItem(entry) {
+        const item = el("li", "recent-item");
+        item.append(el("span", "recent-main", `${entry.repo}#${entry.issue}`));
+        item.append(
+          el("span", `phase phase-${phaseKey(entry.phase)}`, phaseLabel[entry.phase] ?? entry.phase),
+        );
+        item.append(el("span", "recent-meta", statusLabel[entry.status] ?? entry.status));
+        if (entry.seconds !== null && entry.seconds !== undefined) {
+          item.append(el("span", "recent-meta", fmtElapsed(entry.seconds)));
+        }
+        const prUrl = safeHref(entry.pr);
+        if (prUrl) item.append(link("PR", prUrl));
+        const finished = ago(entry.finishedAt);
+        if (finished) item.append(el("span", "recent-meta", finished));
+        return item;
+      }
+
+      function render(data) {
         const runner = data.runner ?? {};
-        document.getElementById("summary").textContent =
-          `${runner.usedSlots ?? 0} laufend · ${runner.freeSlots ?? 0} Platz frei · Stand ${new Date(data.now).toLocaleTimeString("de-CH", { hour: "2-digit", minute: "2-digit" })}`;
-        const jobs = document.getElementById("jobs");
-        jobs.replaceChildren(...(data.jobs ?? []).map(card));
-        document.getElementById("recent").textContent =
-          (data.recent ?? []).length ? `${data.recent.length} abgeschlossene Läufe` : "Noch nichts in den letzten 60 Minuten.";
-      };
+        const jobs = Array.isArray(data.jobs) ? data.jobs : [];
+        const recent = Array.isArray(data.recent) ? data.recent : [];
 
-      const load = async () => {
+        document.getElementById("demo-badge").hidden = !data.demo;
+
+        const now = data.now ? new Date(data.now) : new Date();
+        const stand = Number.isNaN(now.getTime())
+          ? "—"
+          : now.toLocaleTimeString("de-CH", {
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            });
+        document.getElementById("summary").textContent =
+          `${jobs.length} laufend · ${runner.usedSlots ?? 0} belegt · ${runner.freeSlots ?? 0} frei · Stand ${stand}`;
+
+        const container = document.getElementById("jobs");
+        container.replaceChildren(...jobs.map(card));
+        container.setAttribute("aria-busy", "false");
+        document.getElementById("empty").hidden = jobs.length > 0;
+
+        const list = document.getElementById("recent");
+        if (recent.length) {
+          list.replaceChildren(...recent.map(recentItem));
+        } else {
+          list.replaceChildren(el("li", "empty", "Noch nichts in den letzten 60 Minuten."));
+        }
+      }
+
+      let inFlight = false;
+      function setOffline(offline) {
+        document.getElementById("live-dot").classList.toggle("offline", offline);
+        if (offline) {
+          document.getElementById("summary").textContent = "Keine Verbindung – neuer Versuch läuft …";
+        }
+      }
+
+      async function load() {
+        if (inFlight) return;
+        inFlight = true;
         try {
           const res = await fetch("api/overview", { cache: "no-store" });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           render(await res.json());
-        } catch (err) {
-          document.getElementById("summary").textContent = `Demo-Daten nicht erreichbar: ${err.message}`;
+          setOffline(false);
+        } catch {
+          setOffline(true);
+        } finally {
+          inFlight = false;
         }
-      };
+      }
 
       load();
-      setInterval(load, 5000);
+      setInterval(load, 2000);
     </script>
   </body>
 </html>
