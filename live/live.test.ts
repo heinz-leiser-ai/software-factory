@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createDockerSource,
+  healthOf,
   parseClaudeJsonl,
   readLiveFile,
   redact,
@@ -68,6 +69,16 @@ test("Demo-Server liefert die Startseite mit relativen URLs", async () => {
     assert.ok(html.includes('"api/overview"'), "die Oberfläche nutzt eine relative API-URL");
     assert.ok(!html.includes('"/api/'), "keine absoluten API-URLs in der Oberfläche");
     assert.match(html, /2000/, "die Oberfläche pollt alle 2000 ms");
+  });
+});
+
+test("Oberfläche nennt Stillstand, Beendet und fehlendes Log", async () => {
+  await withDemoServer(async (base) => {
+    const html = await (await fetch(`${base}/`)).text();
+    assert.ok(html.includes("keine neuen Events"), "Warnhinweis bei quiet/stale");
+    assert.ok(html.includes("Noch kein Log"), "no-events ist als «Noch kein Log» benannt");
+    assert.ok(html.includes("Beendet"), "exited ist als «Beendet» benannt");
+    assert.ok(html.includes("lastEventAgeSec"), "die Oberfläche nutzt das Event-Alter");
   });
 });
 
@@ -195,6 +206,69 @@ function sourceWith(fixture: DockerFixture, extra: Partial<DockerSourceOptions> 
 }
 
 const NOW = new Date("2026-11-28T10:05:00Z");
+
+// ---------- Gesundheit als reine Funktion ----------
+
+const HEALTH_NOW = new Date("2026-11-28T12:00:00Z");
+
+/** ISO-Zeitstempel, der genau `ageSec` Sekunden vor `now` liegt. */
+function eventAt(now: Date, ageSec: number): string {
+  return new Date(now.getTime() - ageSec * 1000).toISOString();
+}
+
+test("healthOf: exited, sobald der Container nicht läuft", () => {
+  assert.equal(
+    healthOf({ running: false, lastEventAt: eventAt(HEALTH_NOW, 5), now: HEALTH_NOW }),
+    "exited",
+  );
+  assert.equal(
+    healthOf({ running: false, lastEventAt: null, now: HEALTH_NOW }),
+    "exited",
+  );
+});
+
+test("healthOf: no-events ohne letzten oder mit ungültigem Event-Zeitpunkt", () => {
+  assert.equal(healthOf({ running: true, lastEventAt: null, now: HEALTH_NOW }), "no-events");
+  assert.equal(
+    healthOf({ running: true, lastEventAt: "kein-datum", now: HEALTH_NOW }),
+    "no-events",
+  );
+});
+
+test("healthOf: ok, quiet und stale an festen Zeitpunkten mit den Standardwerten", () => {
+  const at = (ageSec: number) =>
+    healthOf({ running: true, lastEventAt: eventAt(HEALTH_NOW, ageSec), now: HEALTH_NOW });
+
+  assert.equal(at(0), "ok");
+  assert.equal(at(119), "ok");
+  assert.equal(at(120), "quiet", "exakt quietAfterSeconds ist quiet");
+  assert.equal(at(599), "quiet");
+  assert.equal(at(600), "stale", "exakt staleAfterSeconds ist stale");
+  assert.equal(at(601), "stale");
+});
+
+test("healthOf: konfigurierbare Schwellen 60/300", () => {
+  const at = (ageSec: number) =>
+    healthOf({
+      running: true,
+      lastEventAt: eventAt(HEALTH_NOW, ageSec),
+      quietAfterSeconds: 60,
+      staleAfterSeconds: 300,
+      now: HEALTH_NOW,
+    });
+
+  assert.equal(at(59), "ok");
+  assert.equal(at(60), "quiet", "exakt quietAfterSeconds ist quiet");
+  assert.equal(at(299), "quiet");
+  assert.equal(at(300), "stale", "exakt staleAfterSeconds ist stale");
+  assert.equal(at(3000), "stale");
+});
+
+test("healthOf: akzeptiert now als Zahl oder Date", () => {
+  const lastEventAt = eventAt(HEALTH_NOW, 90);
+  assert.equal(healthOf({ running: true, lastEventAt, now: HEALTH_NOW }), "ok");
+  assert.equal(healthOf({ running: true, lastEventAt, now: HEALTH_NOW.getTime() }), "ok");
+});
 
 // ---------- Parser für claude.jsonl ----------
 
@@ -434,6 +508,57 @@ test("Collector zeigt einen Job mit Status, aber ohne Log, als no-events", async
   assert.equal(job.lastEventAgeSec, null);
   assert.equal(job.health, "no-events");
   assert.equal(job.lastLog, null);
+});
+
+test("Collector wendet konfigurierbare Gesundheitsschwellen an", async () => {
+  const dataDir = tmp();
+  const writeEvent = (issue: number, timestamp: string): void => {
+    const dir = jobDir(dataDir, REPO, issue);
+    writeFileSync(
+      join(dir, "claude.jsonl"),
+      line({
+        type: "assistant",
+        session_id: `s${issue}`,
+        timestamp,
+        message: { content: [{ type: "tool_use", name: "Edit", input: { file_path: "a.ts" } }] },
+      }),
+    );
+  };
+  writeEvent(7, "2026-11-28T10:03:30Z"); // 90 s alt
+  writeEvent(8, "2026-11-28T09:59:10Z"); // 350 s alt
+
+  const source = createDockerSource({
+    dataDir,
+    repos: [REPO],
+    maxParallel: 4,
+    pollSeconds: 30,
+    quietAfterSeconds: 60,
+    staleAfterSeconds: 300,
+    docker: fakeDocker({
+      normal: ["sf-acme-widget-7", "sf-acme-widget-8"],
+      inspect: {
+        "sf-acme-widget-7": {
+          labels: { "sf.repo": REPO, "sf.issue": "7", "sf.phase": "build", "sf.mode": "new" },
+          running: true,
+          startedAt: "2026-11-28T10:00:00Z",
+        },
+        "sf-acme-widget-8": {
+          labels: { "sf.repo": REPO, "sf.issue": "8", "sf.phase": "build", "sf.mode": "new" },
+          running: true,
+          startedAt: "2026-11-28T10:00:00Z",
+        },
+      },
+    }),
+  });
+
+  const jobs = (await source.overview(NOW)).jobs;
+  assert.equal(jobs.length, 2);
+  const job7 = jobs.find((job) => job.issue === 7);
+  const job8 = jobs.find((job) => job.issue === 8);
+  assert.equal(job7?.health, "quiet");
+  assert.equal(job7?.lastEventAgeSec, 90);
+  assert.equal(job8?.health, "stale");
+  assert.equal(job8?.lastEventAgeSec, 350);
 });
 
 test("Collector kennzeichnet einen beendeten Container als exited", async () => {
