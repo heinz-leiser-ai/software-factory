@@ -123,6 +123,10 @@ Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem
 
 Tests für den Runner: `node --test runner/main.test.ts` (Node 22.6+, ohne GitHub und Docker).
 
+## Live-Leitstand (Self-Hosting)
+
+Dieses Repo ist seit dem 28.11.2026 auch ein Factory-Projekt: Der Live-Leitstand wird hier gebaut. Konzept: `docs/live-factory-dashboard.md`. Stack und Befehle: `docs/stack.md`. Die Spec ist das GitHub-Issue mit dem Label `factory`; die Entscheidungen stehen in `docs/adr/0001-live-leitstand-im-runner.md`.
+
 ## Lizenz
 
 MIT

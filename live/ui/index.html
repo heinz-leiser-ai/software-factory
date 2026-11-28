@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="de-CH">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Factory Live</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f7f9;
+        --panel: #ffffff;
+        --text: #1a1d21;
+        --muted: #5f6b76;
+        --border: #dde2e7;
+        --accent: #b45309;
+        --accent-soft: #fef3c7;
+        --ok: #15803d;
+        --warn: #b45309;
+        --shadow: 0 1px 2px rgb(15 23 42 / 6%), 0 8px 24px rgb(15 23 42 / 4%);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f1216;
+          --panel: #171c22;
+          --text: #e8edf2;
+          --muted: #9aa7b4;
+          --border: #2a323c;
+          --accent: #f59e0b;
+          --accent-soft: #3a2a0a;
+          --ok: #4ade80;
+          --warn: #fbbf24;
+          --shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 8px 24px rgb(0 0 0 / 24%);
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      main { max-width: 1040px; margin: 0 auto; padding: 24px 20px 48px; }
+      header {
+        display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px;
+        padding-bottom: 16px; border-bottom: 1px solid var(--border);
+      }
+      h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+      .dot { width: 8px; height: 8px; border-radius: 999px; background: var(--ok); display: inline-block; }
+      .summary { color: var(--muted); font-variant-numeric: tabular-nums; }
+      .demo {
+        margin-left: auto; font-size: 12px; font-weight: 600; color: var(--accent);
+        background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+        padding: 3px 9px; border-radius: 999px;
+      }
+      .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+      .filter {
+        border: 1px solid var(--border); background: var(--panel); color: var(--muted);
+        padding: 5px 11px; border-radius: 999px; font: inherit; font-size: 13px; cursor: default;
+      }
+      .filter[aria-pressed="true"] { color: var(--text); border-color: var(--text); }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+      .card {
+        background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+        padding: 16px; box-shadow: var(--shadow);
+      }
+      .card-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+      .repo { font-weight: 650; font-size: 14px; }
+      .phase {
+        font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase;
+        color: var(--accent); background: var(--accent-soft); padding: 3px 8px; border-radius: 999px;
+      }
+      .status { margin-top: 2px; color: var(--muted); font-size: 13px; }
+      .elapsed { font-variant-numeric: tabular-nums; font-size: 22px; font-weight: 600; margin: 12px 0 2px; }
+      .activity {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+        background: color-mix(in srgb, var(--border) 35%, transparent);
+        padding: 8px 10px; border-radius: 8px; overflow-wrap: anywhere;
+      }
+      .meta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 12px; }
+      .health { display: inline-flex; align-items: center; gap: 5px; }
+      .health.ok { color: var(--ok); }
+      .health.quiet, .health.stale { color: var(--warn); }
+      .links { display: flex; gap: 14px; margin-top: 14px; font-size: 13px; }
+      .links a { color: inherit; text-underline-offset: 3px; }
+      h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 28px 0 10px; }
+      .empty { color: var(--muted); font-size: 13px; border: 1px dashed var(--border); border-radius: 10px; padding: 18px; }
+      footer { margin-top: 32px; color: var(--muted); font-size: 12px; }
+      @media (max-width: 480px) {
+        main { padding: 16px 14px 32px; }
+        .elapsed { font-size: 20px; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1><span class="dot"></span> Factory Live</h1>
+        <span class="summary" id="summary">Lade …</span>
+        <span class="demo">Demo-Modus</span>
+      </header>
+
+      <div class="toolbar" aria-label="Filter">
+        <button class="filter" aria-pressed="true">Alle</button>
+        <button class="filter" aria-pressed="false">Prüfung</button>
+        <button class="filter" aria-pressed="false">Entwicklung</button>
+        <button class="filter" aria-pressed="false">Abnahme</button>
+      </div>
+
+      <section class="grid" id="jobs" aria-live="polite"></section>
+
+      <h2>Zuletzt fertig</h2>
+      <div class="empty" id="recent">Noch nichts in den letzten 60 Minuten.</div>
+
+      <footer>
+        Platzhalter für den Live-Leitstand. Die echte Ansicht entsteht über die Factory;
+        diese Seite zeigt bereits die geplante Kartenform mit Beispieldaten.
+      </footer>
+    </main>
+
+    <script type="module">
+      const phaseLabel = { check: "Prüfung", build: "Entwicklung", accept: "Abnahme", improve: "Verbesserung" };
+      const statusLabel = { working: "In Arbeit", question: "Rückfrage", approved: "Freigegeben", built: "Gebaut", accepted: "Angenommen", failed: "Fehlgeschlagen" };
+      const stepLabel = { checking: "Prüfung", architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests", accepting: "Abnahme" };
+
+      const fmtElapsed = (sec) => {
+        const s = Math.max(0, Number(sec) || 0);
+        const h = Math.floor(s / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        const r = s % 60;
+        return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+      };
+
+      const ago = (iso) => {
+        if (!iso) return "—";
+        const sec = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+        if (sec < 60) return `vor ${sec} s`;
+        if (sec < 3600) return `vor ${Math.round(sec / 60)} min`;
+        return `vor ${Math.round(sec / 3600)} h`;
+      };
+
+      const card = (job) => {
+        const el = document.createElement("article");
+        el.className = "card";
+        const phase = phaseLabel[job.phase] ?? job.phase;
+        const status = statusLabel[job.status] ?? job.status;
+        const step = stepLabel[job.step] ?? job.step;
+        const activity = job.activity?.tool ? `${job.activity.tool} ${job.activity.detail ?? ""}`.trim() : job.lastLog ?? "Noch keine Aktivität";
+        el.innerHTML = `
+          <div class="card-head">
+            <span class="repo">${job.repo}#${job.issue}</span>
+            <span class="phase">${phase}</span>
+          </div>
+          <div class="status">${status} · ${step}</div>
+          <div class="elapsed">${fmtElapsed(job.elapsedSec)}</div>
+          <div class="activity">${activity}</div>
+          <div class="meta">
+            <span class="health ${job.health}"><span class="dot"></span>${job.health}</span>
+            <span>${ago(job.lastEventAt)}</span>
+          </div>
+          <div class="links">
+            <a href="${job.issueUrl}" target="_blank" rel="noreferrer">Issue</a>
+            <a href="#" aria-disabled="true">Log</a>
+          </div>`;
+        return el;
+      };
+
+      const render = (data) => {
+        const runner = data.runner ?? {};
+        document.getElementById("summary").textContent =
+          `${runner.usedSlots ?? 0} laufend · ${runner.freeSlots ?? 0} Platz frei · Stand ${new Date(data.now).toLocaleTimeString("de-CH", { hour: "2-digit", minute: "2-digit" })}`;
+        const jobs = document.getElementById("jobs");
+        jobs.replaceChildren(...(data.jobs ?? []).map(card));
+        document.getElementById("recent").textContent =
+          (data.recent ?? []).length ? `${data.recent.length} abgeschlossene Läufe` : "Noch nichts in den letzten 60 Minuten.";
+      };
+
+      const load = async () => {
+        try {
+          const res = await fetch("api/overview", { cache: "no-store" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          render(await res.json());
+        } catch (err) {
+          document.getElementById("summary").textContent = `Demo-Daten nicht erreichbar: ${err.message}`;
+        }
+      };
+
+      load();
+      setInterval(load, 5000);
+    </script>
+  </body>
+</html>
