@@ -25,6 +25,7 @@ import {
   type LiveSource,
   type Overview,
 } from "./live.ts";
+import { createDemoSource } from "./demo.mjs";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/overview.json", import.meta.url), "utf8"),
@@ -38,11 +39,17 @@ function fixtureSource(): LiveSource {
   };
 }
 
-async function withDemoServer(
+async function withServer(
+  source: LiveSource,
   fn: (base: string) => Promise<void>,
-  source: LiveSource = fixtureSource(),
+  options: { demo?: boolean } = {},
 ): Promise<void> {
-  const server = await startLiveServer({ host: "127.0.0.1", port: 0, source, demo: true });
+  const server = await startLiveServer({
+    host: "127.0.0.1",
+    port: 0,
+    source,
+    demo: options.demo,
+  });
   const address = server.address();
   if (!address || typeof address === "string") {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -55,6 +62,13 @@ async function withDemoServer(
       server.close((err) => (err ? reject(err) : resolve()));
     });
   }
+}
+
+async function withDemoServer(
+  fn: (base: string) => Promise<void>,
+  source: LiveSource = fixtureSource(),
+): Promise<void> {
+  await withServer(source, fn, { demo: true });
 }
 
 test("Demo-Server liefert die Startseite mit relativen URLs", async () => {
@@ -755,6 +769,302 @@ test("Collector folgt keinen Symlinks aus dem Job-Ordner", async () => {
   assert.equal(overview.jobs[0].summary, null);
   assert.equal(overview.jobs[0].activity, null);
   assert.ok(!JSON.stringify(overview).includes("TOPSECRET"));
+});
+
+// ---------- Details und Log (Ticket #6) ----------
+
+const JOB_LABELS = {
+  "sf.repo": REPO,
+  "sf.issue": "7",
+  "sf.phase": "build",
+  "sf.mode": "new",
+};
+
+/** Quelle mit genau einem regelmässigen Job im übergebenen Datenverzeichnis. */
+function regularSource(
+  dataDir: string,
+  extra: Partial<DockerSourceOptions> = {},
+  labels: Record<string, string> = JOB_LABELS,
+): LiveSource {
+  return createDockerSource({
+    dataDir,
+    repos: [REPO],
+    maxParallel: 4,
+    pollSeconds: 30,
+    docker: fakeDocker({
+      normal: ["sf-acme-widget-7"],
+      inspect: {
+        "sf-acme-widget-7": {
+          labels,
+          running: true,
+          startedAt: "2026-11-28T10:00:00Z",
+        },
+      },
+    }),
+    ...extra,
+  });
+}
+
+function toolLine(name: string, index: number, detail = `datei-${index}.ts`): string {
+  return line({
+    type: "assistant",
+    session_id: "s1",
+    timestamp: `2026-11-28T10:04:${String(index).padStart(2, "0")}Z`,
+    message: {
+      content: [{ type: "tool_use", name, input: { file_path: detail } }],
+    },
+  });
+}
+
+test("Collector liefert Job-Details mit denselben Feldern wie die Übersicht", async () => {
+  const dataDir = tmp();
+  const dir = jobDir(dataDir, REPO, 7);
+  writeFileSync(
+    join(dir, "status.json"),
+    JSON.stringify({ status: "working", step: "implementing", phase: "build", summary: "Baut." }),
+  );
+  writeFileSync(join(dir, "claude.jsonl"), toolLine("Edit", 1, "live/live.ts"));
+
+  const source = regularSource(dataDir);
+  const overview = await source.overview(NOW);
+  assert.equal(overview.jobs.length, 1);
+  const summary = overview.jobs[0];
+
+  assert.equal(typeof source.job, "function", "die Quelle implementiert job");
+  const detail = await source.job?.(summary.id, NOW);
+  assert.ok(detail, "bekannte ID liefert Details");
+  assert.deepEqual(detail, summary);
+  assert.equal(detail.container?.name, "sf-acme-widget-7");
+  assert.equal(detail.container?.image, "software-factory-job:latest");
+  assert.equal(detail.container?.running, true);
+});
+
+test("Collector liefert für unbekannte Job-IDs null", async () => {
+  const source = regularSource(tmp());
+  assert.equal(await source.job?.("gibt-es-nicht", NOW), null);
+});
+
+test("Log liefert claude.jsonl und claude.err getrennt, begrenzt und gekürzt", async () => {
+  const dataDir = tmp();
+  const dir = jobDir(dataDir, REPO, 7);
+  const jsonl = Array.from({ length: 10 }, (_, i) => toolLine(`Tool${i}`, i)).join("");
+  writeFileSync(join(dir, "claude.jsonl"), jsonl);
+  writeFileSync(join(dir, "claude.err"), "err-1\nerr-2\nerr-3\n");
+
+  await withServer(regularSource(dataDir), async (base) => {
+    const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=3`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /application\/json/);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+
+    const data = await res.json();
+    assert.equal(data.jobId, "sf-acme-widget-7");
+    assert.equal(data.jsonl.lines.length, 3, "höchstens tail Zeilen aus claude.jsonl");
+    assert.ok(data.jsonl.lines[2].includes("Tool9"), "die neuesten Zeilen gewinnen");
+    assert.equal(data.jsonl.truncated, true);
+    assert.match(data.jsonl.note, /letzten 3 Zeilen/);
+    assert.equal(data.err.lines.length, 3, "claude.err wird ebenfalls begrenzt");
+    assert.equal(data.err.truncated, false);
+    assert.equal(data.truncated, true);
+    assert.equal(data.lines.length, 3, "die Hauptzeilen entsprechen claude.jsonl");
+  });
+});
+
+test("Log ohne Dateien ist ein leerer Block mit Hinweis, kein Fehler", async () => {
+  const dataDir = tmp();
+  jobDir(dataDir, REPO, 7); // Ordner vorhanden, aber keine Logdateien
+
+  await withServer(regularSource(dataDir), async (base) => {
+    const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=300`);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.deepEqual(data.jsonl.lines, []);
+    assert.deepEqual(data.err.lines, []);
+    assert.equal(data.jsonl.truncated, false);
+    assert.equal(data.err.truncated, false);
+    assert.match(data.jsonl.note, /fehlt/);
+    assert.match(data.err.note, /fehlt/);
+  });
+});
+
+test("Log weist ungültige tail-Werte mit 400 und verständlicher Meldung ab", async () => {
+  await withServer(regularSource(tmp()), async (base) => {
+    for (const tail of ["abc", "0", "-1", "1.5", "1001", "", "1e3", " 5"]) {
+      const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=${encodeURIComponent(tail)}`);
+      assert.equal(res.status, 400, `tail=${JSON.stringify(tail)} muss 400 liefern`);
+      const data = await res.json();
+      assert.match(data.error, /tail/);
+      assert.match(data.error, /1 und 1000/);
+      assert.equal(res.headers.get("cache-control"), "no-store");
+    }
+
+    for (const tail of ["1", "5", "1000"]) {
+      const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=${tail}`);
+      assert.equal(res.status, 200, `tail=${tail} ist gültig`);
+    }
+
+    const withoutTail = await fetch(`${base}/api/jobs/sf-acme-widget-7/log`);
+    assert.equal(withoutTail.status, 200, "ohne tail gilt der Standard 300");
+  });
+});
+
+test("Details und Log weisen Pfad-Manipulation ohne fremde Dateien ab", async () => {
+  await withServer(regularSource(tmp()), async (base) => {
+    const paths = [
+      "/api/jobs/%2e%2e",
+      "/api/jobs/%2Fetc%2Fpasswd",
+      "/api/jobs/..%2F..%2Fetc%2Fpasswd",
+      "/api/jobs/%2e%2e%2fgeheim",
+      "/api/jobs/%00",
+      "/api/jobs/a%2Fb",
+      "/api/jobs/%ZZ",
+      "/api/jobs/%2e%2e/log?tail=5",
+      "/api/jobs/..%2Fgeheim/log?tail=5",
+      "/api/jobs/%00/log?tail=5",
+      "/api/jobs/%ZZ/log?tail=5",
+    ];
+    for (const path of paths) {
+      const res = await fetch(`${base}${path}`);
+      assert.ok(res.status === 400 || res.status === 404, `${path} => ${res.status}`);
+      const body = await res.text();
+      assert.ok(!body.includes("root:"), `${path} darf keine fremde Datei lesen`);
+      assert.ok(!body.includes("/etc/passwd"), `${path} darf keine Serverpfade nennen`);
+    }
+  });
+});
+
+test("Log ignoriert Container ausserhalb der Allowlist", async () => {
+  const dataDir = tmp();
+  const outside = jobDir(dataDir, "evil/other", 1);
+  writeFileSync(join(outside, "claude.err"), "SECRET-AUSSERHALB\n");
+
+  const source = regularSource(dataDir, {}, {
+    "sf.repo": "evil/other",
+    "sf.issue": "1",
+    "sf.phase": "build",
+    "sf.mode": "new",
+  });
+
+  await withServer(source, async (base) => {
+    const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=300`);
+    assert.equal(res.status, 404);
+    const body = await res.text();
+    assert.ok(!body.includes("SECRET-AUSSERHALB"));
+  });
+});
+
+test("Log-Antworten sind redigiert", async () => {
+  const dataDir = tmp();
+  const dir = jobDir(dataDir, REPO, 7);
+  writeFileSync(
+    join(dir, "claude.jsonl"),
+    line({
+      type: "assistant",
+      session_id: "s1",
+      timestamp: "2026-11-28T10:04:00Z",
+      message: {
+        content: [{ type: "tool_use", name: "Bash", input: { command: "GH_TOKEN=geheim" } }],
+      },
+    }) + "Authorization: Bearer eyJhbGciOi\n",
+  );
+  writeFileSync(join(dir, "claude.err"), "sk-ant-oat01-AbC_d-ef\n");
+
+  await withServer(regularSource(dataDir), async (base) => {
+    const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=300`);
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    for (const secret of ["geheim", "eyJhbGciOi", "sk-ant-oat01"]) {
+      assert.ok(!body.includes(secret), `${secret} darf im Log nicht vorkommen`);
+    }
+    assert.ok(body.includes("[Zugangsdaten entfernt]"));
+    assert.doesNotThrow(() => JSON.parse(body), "redigiertes JSON bleibt gültig");
+  });
+});
+
+test("Log begrenzt das Lesen auf 512 KB und weist auf die Kürzung hin", async () => {
+  const dataDir = tmp();
+  const dir = jobDir(dataDir, REPO, 7);
+  const padding = "x".repeat(600 * 1024) + "\n";
+  const recent = toolLine("LetztesTool", 59, "neu.ts");
+  writeFileSync(join(dir, "claude.jsonl"), padding + recent);
+  writeFileSync(join(dir, "claude.err"), "ok\n");
+
+  await withServer(regularSource(dataDir), async (base) => {
+    const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=1000`);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.jsonl.truncated, true);
+    assert.ok(data.jsonl.lines.length <= 1000);
+    assert.ok(
+      data.jsonl.lines.some((entry: string) => entry.includes("LetztesTool")),
+      "die neueste Zeile bleibt erhalten",
+    );
+    assert.match(data.jsonl.note, /begrenzt/i);
+    assert.ok(
+      data.jsonl.lines.join("\n").length <= 512 * 1024,
+      "höchstens 512 KB aus claude.jsonl",
+    );
+  });
+});
+
+test("Log-Endpunkt akzeptiert nur GET", async () => {
+  await withServer(regularSource(tmp()), async (base) => {
+    const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=5`, { method: "POST" });
+    assert.equal(res.status, 405);
+  });
+});
+
+test("Demo-Quelle liefert Detail und Log eines bekannten Jobs", async () => {
+  const source = createDemoSource();
+  const demoJob = fixture.jobs[0];
+
+  await withServer(source, async (base) => {
+    const detailRes = await fetch(`${base}/api/jobs/${encodeURIComponent(demoJob.id)}`);
+    assert.equal(detailRes.status, 200);
+    const detail = await detailRes.json();
+    assert.equal(detail.id, demoJob.id);
+    assert.equal(detail.issue, demoJob.issue);
+    assert.equal(detail.container?.name, demoJob.container?.name);
+
+    const logRes = await fetch(`${base}/api/jobs/${encodeURIComponent(demoJob.id)}/log?tail=5`);
+    assert.equal(logRes.status, 200);
+    const logData = await logRes.json();
+    assert.equal(logData.jobId, demoJob.id);
+    assert.equal(logData.jsonl.lines.length, 5);
+    assert.equal(logData.jsonl.truncated, true, "die Fixture hat mehr als 5 Zeilen");
+    assert.match(logData.jsonl.note, /letzten 5 Zeilen/);
+    assert.ok(logData.err.lines.length > 0, "claude.err der Fixture wird geliefert");
+
+    const unknown = await fetch(`${base}/api/jobs/gibt-es-nicht/log?tail=5`);
+    assert.equal(unknown.status, 404);
+  }, { demo: true });
+});
+
+test("Demo-Fixture enthält eine abgeschnittene Zeile", async () => {
+  const source = createDemoSource();
+
+  await withServer(source, async (base) => {
+    const res = await fetch(`${base}/api/jobs/sf-heinz-leiser-ai-shop-21/log?tail=300`);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    const last = data.jsonl.lines[data.jsonl.lines.length - 1];
+    assert.match(last, /"comm$/);
+    assert.throws(() => JSON.parse(last), "die letzte Zeile ist absichtlich unvollständig");
+  }, { demo: true });
+});
+
+test("Oberfläche bindet den Log-Drawer relativ und ohne innerHTML ein", async () => {
+  await withDemoServer(async (base) => {
+    const html = await (await fetch(`${base}/`)).text();
+    assert.ok(html.includes('id="log-drawer"'), "Log-Drawer vorhanden");
+    assert.ok(html.includes('id="log-close"'), "Schliessen-Knopf vorhanden");
+    assert.ok(html.includes("showModal"), "der Dialog wird modal geöffnet");
+    assert.ok(html.includes("api/jobs/"), "das Log wird relativ geladen");
+    assert.ok(html.includes("tail=300"), "der Standard-Tail ist 300");
+    assert.ok(!html.includes("innerHTML"), "die Oberfläche nutzt nur textContent");
+    assert.ok(html.includes("scrollTop"), "die Scrollposition wird berücksichtigt");
+    assert.ok(html.includes("max-width: 480px"), "Vollbild auf schmalen Geräten");
+  });
 });
 
 // ---------- API redigiert Antworten ----------

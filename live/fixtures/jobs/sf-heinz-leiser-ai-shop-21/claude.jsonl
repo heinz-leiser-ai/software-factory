@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"demo-21","timestamp":"2026-11-28T15:20:00Z"}
+{"type":"assistant","session_id":"demo-21","timestamp":"2026-11-28T15:24:10Z","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"packages/cart/src/checkout.ts"}}]}}
+{"type":"assistant","session_id":"demo-21","timestamp":"2026-11-28T15:25:30Z","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"packages/cart/src/checkout.ts"}}]}}
+{"type":"assistant","session_id":"demo-21","timestamp":"2026-11-28T15:29:00Z","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"npm run test:e2e"}}]}}
+{"type":"assistant","session_id":"demo-21","timestamp":"2026-11-28T15:29:01Z","message":{"content":[{"type":"tool_use","name":"Bash","input":{"comm

@@ -120,7 +120,14 @@ export type LiveSource = {
 // Dateien im Job-Ordner kommen aus dem Container. Gelesen werden nur normale
 // Dateien (keine Symlinks, Pipes oder Geräte) und höchstens die letzten Bytes.
 
-export type SafeRead = { text: string; mtimeMs: number };
+export type SafeRead = {
+  text: string;
+  mtimeMs: number;
+  /** Ab welchem Byte des Gesamtinhalts gelesen wurde; > 0 heisst gekürzt. */
+  start: number;
+  /** Gesamtgrösse der Datei in Bytes. */
+  size: number;
+};
 
 /** Liest eine normale Datei und liefert ihren Inhalt und ihre mtime. */
 export function readLiveFileInfo(path: string, maxBytes = 1_000_000): SafeRead | null {
@@ -142,7 +149,12 @@ export function readLiveFileInfo(path: string, maxBytes = 1_000_000): SafeRead |
       if (n <= 0) break;
       off += n;
     }
-    return { text: buf.subarray(0, off).toString("utf8"), mtimeMs: st.mtimeMs };
+    return {
+      text: buf.subarray(0, off).toString("utf8"),
+      mtimeMs: st.mtimeMs,
+      start,
+      size: st.size,
+    };
   } catch {
     return null;
   } finally {
@@ -330,6 +342,16 @@ const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const MAX_JSONL_BYTES = 512 * 1024;
 const MAX_ERR_BYTES = 4096;
 const MAX_LAST_LOG = 200;
+const MAX_LOG_BYTES = 512 * 1024;
+const MAX_LOG_ERR_BYTES = 64 * 1024;
+const DEFAULT_TAIL = 300;
+const MAX_TAIL = 1000;
+const SAFE_JOB_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+
+/** Job-IDs sind Container-Namen; keine Pfade, keine Punkt-Punkt-Segmente. */
+function validJobId(id: string): boolean {
+  return SAFE_JOB_ID.test(id) && !id.includes("..");
+}
 
 function validRepo(repo: string): boolean {
   if (!REPO_PATTERN.test(repo)) return false;
@@ -427,6 +449,120 @@ function lastLine(text: string | null): string | null {
   const lines = text.split("\n").map((entry) => entry.trim()).filter(Boolean);
   const last = lines.length > 0 ? lines[lines.length - 1] : "";
   return last ? redact(collapse(last).slice(0, MAX_LAST_LOG)) : null;
+}
+
+/** Zerlegt einen Logtext in Zeilen, ohne die leere Zeile nach dem letzten Umbruch. */
+function splitLogLines(text: string): string[] {
+  const lines = text.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines;
+}
+
+/**
+ * Baut einen Log-Block aus dem gelesenen Dateiende. Eine wegen des Leselimits
+ * mitten in der Datei beginnende erste Zeile wird verworfen; die letzten `tail`
+ * Zeilen bleiben erhalten. Jede Zeile läuft durch die Redaction.
+ */
+function logChunk(
+  read: SafeRead | null,
+  tail: number,
+  missingName: string,
+  budgetBytes: number,
+): LogChunk {
+  if (!read) {
+    return { lines: [], truncated: false, note: `${missingName} fehlt.` };
+  }
+
+  let lines = splitLogLines(read.text);
+  const windowTruncated = read.start > 0 && lines.length > 0;
+  if (windowTruncated) lines = lines.slice(1);
+
+  const lineTruncated = lines.length > tail;
+  const kept = lineTruncated ? lines.slice(lines.length - tail) : lines;
+  const redacted = kept.map((entry) => redact(entry));
+
+  const notes: string[] = [];
+  if (windowTruncated) {
+    notes.push(
+      `Datei auf ${Math.round(budgetBytes / 1024)} KB begrenzt; Anfang abgeschnitten.`,
+    );
+  }
+  if (lineTruncated) notes.push(`Nur die letzten ${redacted.length} Zeilen.`);
+
+  return {
+    lines: redacted,
+    truncated: windowTruncated || lineTruncated,
+    ...(notes.length > 0 ? { note: notes.join(" ") } : {}),
+  };
+}
+
+/** Baut die Antwort des Log-Endpunkts aus den gelesenen Rohdaten. */
+export function buildLogResponse(
+  jobId: string,
+  jsonlRead: SafeRead | null,
+  errRead: SafeRead | null,
+  tail: number,
+): LogResponse {
+  const jsonl = logChunk(jsonlRead, tail, "claude.jsonl", MAX_LOG_BYTES);
+  const err = logChunk(errRead, tail, "claude.err", MAX_LOG_ERR_BYTES);
+  const truncated = jsonl.truncated || err.truncated;
+  return {
+    jobId,
+    lines: jsonl.lines,
+    truncated,
+    ...(truncated ? { note: "Ein Teil des Logs wurde gekürzt." } : {}),
+    jsonl,
+    err,
+  };
+}
+
+function emptyLogResponse(jobId: string, note: string): LogResponse {
+  return {
+    jobId,
+    lines: [],
+    truncated: false,
+    jsonl: { lines: [], truncated: false, note },
+    err: { lines: [], truncated: false, note },
+  };
+}
+
+/** Liest claude.err und claude.jsonl eines Job-Ordners mit dem 512-KB-Budget. */
+function readJobLog(jobId: string, dir: string, tail: number): LogResponse {
+  const err = readLiveFileInfo(join(dir, "claude.err"), MAX_LOG_ERR_BYTES);
+  const errBytes = err ? err.size - err.start : 0;
+  const jsonlBudget = Math.max(0, MAX_LOG_BYTES - errBytes);
+  const jsonl = readLiveFileInfo(join(dir, "claude.jsonl"), jsonlBudget);
+  return buildLogResponse(jobId, jsonl, err, tail);
+}
+
+type LogTarget = { kind: "regular"; dir: string } | { kind: "improve" };
+
+/**
+ * Löst eine Job-ID ausschliesslich über Container-Labels und die Repo-Allowlist
+ * auf. Die URL liefert nie einen Pfad; ohne gültige Labels gibt es kein Ziel.
+ */
+async function resolveLogTarget(
+  id: string,
+  opts: DockerSourceOptions,
+): Promise<LogTarget | null> {
+  if (!validJobId(id)) return null;
+
+  const info = await dockerInspect(opts.docker, id);
+  if (!info) return null;
+
+  const labels = info.Config?.Labels ?? {};
+  if (labels["sf.improve"] === "1") return { kind: "improve" };
+
+  const repo = optionalString(labels["sf.repo"]) ?? "";
+  if (!validRepo(repo) || !opts.repos.includes(repo)) return null;
+
+  const issue = Number(labels["sf.issue"]);
+  if (!Number.isInteger(issue) || issue <= 0) return null;
+
+  return {
+    kind: "regular",
+    dir: join(opts.dataDir, "jobs", `${repo.replace("/", "__")}__${issue}`),
+  };
 }
 
 function containerInfo(
@@ -553,37 +689,54 @@ function improveJob(
  * Die Docker-Abfrage ist injiziert; ohne Docker (Tests) liefert sie leere Listen.
  */
 export function createDockerSource(opts: DockerSourceOptions): LiveSource {
+  async function overview(now: Date): Promise<Overview> {
+    const nowMs = now.getTime();
+    const jobs: JobView[] = [];
+
+    for (const name of await dockerNames(opts.docker, "label=software-factory=1")) {
+      const info = await dockerInspect(opts.docker, name);
+      if (!info) continue;
+      const job = regularJob(name, info, nowMs, opts);
+      if (job) jobs.push(job);
+    }
+
+    for (const name of await dockerNames(opts.docker, "label=sf.improve=1")) {
+      const info = await dockerInspect(opts.docker, name);
+      if (!info) continue;
+      jobs.push(improveJob(name, info, nowMs, opts));
+    }
+
+    const usedSlots = jobs.filter((job) => job.container?.running === true).length;
+    return {
+      now: now.toISOString(),
+      runner: {
+        lastTickAt: null, // Ticket #8 reicht die echten Laufzeitwerte nach.
+        pollSeconds: opts.pollSeconds,
+        maxParallel: opts.maxParallel,
+        usedSlots,
+        freeSlots: Math.max(0, opts.maxParallel - usedSlots),
+      },
+      jobs,
+      recent: [], // Ticket #7.
+    };
+  }
+
   return {
-    async overview(now: Date): Promise<Overview> {
-      const nowMs = now.getTime();
-      const jobs: JobView[] = [];
-
-      for (const name of await dockerNames(opts.docker, "label=software-factory=1")) {
-        const info = await dockerInspect(opts.docker, name);
-        if (!info) continue;
-        const job = regularJob(name, info, nowMs, opts);
-        if (job) jobs.push(job);
+    overview,
+    async job(id: string, now: Date): Promise<JobView | null> {
+      if (!validJobId(id)) return null;
+      // Dieselbe Sicht wie die Übersicht: nur Jobs aus der Allowlist.
+      const data = await overview(now);
+      return data.jobs.find((entry) => entry.id === id) ?? null;
+    },
+    async log(id: string, tail: number): Promise<LogResponse | null> {
+      if (!validJobId(id)) return null;
+      const target = await resolveLogTarget(id, opts);
+      if (!target) return null;
+      if (target.kind === "improve") {
+        return emptyLogResponse(id, "Der Verbesserungslauf hat keinen Job-Ordner.");
       }
-
-      for (const name of await dockerNames(opts.docker, "label=sf.improve=1")) {
-        const info = await dockerInspect(opts.docker, name);
-        if (!info) continue;
-        jobs.push(improveJob(name, info, nowMs, opts));
-      }
-
-      const usedSlots = jobs.filter((job) => job.container?.running === true).length;
-      return {
-        now: now.toISOString(),
-        runner: {
-          lastTickAt: null, // Ticket #8 reicht die echten Laufzeitwerte nach.
-          pollSeconds: opts.pollSeconds,
-          maxParallel: opts.maxParallel,
-          usedSlots,
-          freeSlots: Math.max(0, opts.maxParallel - usedSlots),
-        },
-        jobs,
-        recent: [], // Ticket #7.
-      };
+      return readJobLog(id, target.dir, tail);
     },
   };
 }
@@ -605,6 +758,20 @@ function sendText(
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   sendText(res, status, JSON.stringify(redactDeep(body)), "application/json; charset=utf-8");
+}
+
+type Tail = { ok: true; value: number } | { ok: false; error: string };
+
+/** Standard 300; nur ganze Zahlen von 1 bis 1000 sind erlaubt. */
+function parseTail(raw: string | null): Tail {
+  if (raw === null) return { ok: true, value: DEFAULT_TAIL };
+  const error = "Ungültiger tail-Wert: erwartet eine ganze Zahl zwischen 1 und 1000.";
+  if (!/^[0-9]+$/.test(raw)) return { ok: false, error };
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_TAIL) {
+    return { ok: false, error };
+  }
+  return { ok: true, value };
 }
 
 /**
@@ -645,13 +812,44 @@ export function createLiveServer(opts: {
         return;
       }
 
+      const logMatch = /^\/api\/jobs\/([^/]+)\/log$/.exec(url.pathname);
+      if (logMatch) {
+        let id: string;
+        try {
+          id = decodeURIComponent(logMatch[1]);
+        } catch {
+          sendJson(res, 400, { error: "Ungültige Job-ID" });
+          return;
+        }
+        const tail = parseTail(url.searchParams.get("tail"));
+        if (!tail.ok) {
+          sendJson(res, 400, { error: tail.error });
+          return;
+        }
+        if (!validJobId(id)) {
+          sendJson(res, 400, { error: "Ungültige Job-ID" });
+          return;
+        }
+        const log = opts.source.log ? await opts.source.log(id, tail.value) : null;
+        if (!log) {
+          sendJson(res, 404, { error: "Job nicht gefunden" });
+          return;
+        }
+        sendJson(res, 200, log);
+        return;
+      }
+
       const jobMatch = /^\/api\/jobs\/([^/]+)$/.exec(url.pathname);
       if (jobMatch) {
         let id: string;
         try {
           id = decodeURIComponent(jobMatch[1]);
         } catch {
-          sendJson(res, 404, { error: "Job nicht gefunden" });
+          sendJson(res, 400, { error: "Ungültige Job-ID" });
+          return;
+        }
+        if (!validJobId(id)) {
+          sendJson(res, 400, { error: "Ungültige Job-ID" });
           return;
         }
         const job = opts.source.job ? await opts.source.job(id, clock()) : null;
