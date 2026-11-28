@@ -236,7 +236,14 @@
         const article = el("article", "card");
 
         const head = el("div", "card-head");
-        head.append(el("span", "repo", `${job.repo}#${job.issue}`));
+        const repoName = typeof job.repo === "string" && job.repo.length > 0 ? job.repo : null;
+        const title =
+          job.mode === "improve"
+            ? "Verbesserungslauf"
+            : repoName && job.issue > 0
+              ? `${repoName}#${job.issue}`
+              : repoName ?? "Job";
+        head.append(el("span", "repo", title));
         head.append(
           el("span", `phase phase-${phaseKey(job.phase)}`, phaseLabel[job.phase] ?? job.phase),
         );
