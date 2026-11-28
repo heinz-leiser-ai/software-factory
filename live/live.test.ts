@@ -14,10 +14,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  computeSlots,
   createDockerSource,
   healthOf,
   parseClaudeJsonl,
   readLiveFile,
+  recentJobs,
   redact,
   startLiveServer,
   type DockerSourceOptions,
@@ -1064,6 +1066,187 @@ test("Oberfläche bindet den Log-Drawer relativ und ohne innerHTML ein", async (
     assert.ok(!html.includes("innerHTML"), "die Oberfläche nutzt nur textContent");
     assert.ok(html.includes("scrollTop"), "die Scrollposition wird berücksichtigt");
     assert.ok(html.includes("max-width: 480px"), "Vollbild auf schmalen Geräten");
+  });
+});
+
+// ---------- Slots und «zuletzt fertig» (Ticket #7) ----------
+
+const RECENT_NOW = new Date("2026-11-28T12:00:00Z");
+const PR_URL = "https://github.com/acme/widget/pull/9";
+
+function metricLine(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    t: "2026-11-28T11:30:00.000Z",
+    repo: REPO,
+    issue: 7,
+    phase: "build",
+    mode: "new",
+    status: "accepted",
+    exitCode: 0,
+    seconds: 300,
+    turns: 3,
+    costUsd: 0.1,
+    model: "opus",
+    pr: PR_URL,
+    ...overrides,
+  });
+}
+
+test("computeSlots zählt belegte und freie Plätze und wird nie negativ", () => {
+  assert.deepEqual(computeSlots(4, 0), { usedSlots: 0, freeSlots: 4 });
+  assert.deepEqual(computeSlots(4, 2), { usedSlots: 2, freeSlots: 2 });
+  assert.deepEqual(computeSlots(4, 4), { usedSlots: 4, freeSlots: 0 });
+  assert.deepEqual(computeSlots(4, 7), { usedSlots: 7, freeSlots: 0 });
+  assert.deepEqual(computeSlots(0, 0), { usedSlots: 0, freeSlots: 0 });
+  assert.deepEqual(computeSlots(-2, -3), { usedSlots: 0, freeSlots: 0 });
+});
+
+test("recentJobs nimmt nur Läufe der letzten 60 Minuten, neueste zuerst", () => {
+  const lines = [
+    metricLine({ t: "2026-11-28T11:00:00.000Z", issue: 1 }), // exakt 60 Minuten alt
+    metricLine({ t: "2026-11-28T10:59:59.999Z", issue: 2 }), // eine Millisekunde zu alt
+    metricLine({ t: "2026-11-28T11:30:00.000Z", issue: 3 }),
+    metricLine({ t: "2026-11-28T11:45:00.000Z", issue: 4 }),
+  ];
+
+  const recent = recentJobs(lines, RECENT_NOW);
+  assert.deepEqual(recent.map((entry) => entry.issue), [4, 3, 1]);
+  assert.deepEqual(recent[0], {
+    repo: REPO,
+    issue: 4,
+    phase: "build",
+    mode: "new",
+    status: "accepted",
+    seconds: 300,
+    pr: PR_URL,
+    finishedAt: "2026-11-28T11:45:00.000Z",
+  });
+});
+
+test("recentJobs überspringt kaputte Zeilen und ungültige Einträge", () => {
+  const lines = [
+    "{kaputt",
+    "",
+    "null",
+    "[]",
+    JSON.stringify({ t: "kein-datum", repo: REPO, issue: 5, phase: "build", mode: "new", status: "accepted" }),
+    JSON.stringify({ t: "2026-11-28T11:50:00.000Z", repo: REPO, issue: "x", phase: "build", mode: "new", status: "accepted" }),
+    JSON.stringify({ t: "2026-11-28T11:50:00.000Z", repo: REPO, issue: 5, phase: "", mode: "new", status: "accepted" }),
+    metricLine({ t: "2026-11-28T11:55:00.000Z", issue: 6 }),
+  ];
+
+  const recent = recentJobs(lines, RECENT_NOW);
+  assert.equal(recent.length, 1);
+  assert.equal(recent[0].issue, 6);
+});
+
+test("recentJobs übernimmt den PR-Link; alte Einträge ohne pr bleiben gültig", () => {
+  const withPr = metricLine({ t: "2026-11-28T11:50:00.000Z", issue: 7 });
+  const withoutPr = JSON.stringify({
+    t: "2026-11-28T11:40:00.000Z",
+    repo: REPO,
+    issue: 8,
+    phase: "check",
+    mode: "rework",
+    status: "built",
+  });
+  const unsafePr = metricLine({
+    t: "2026-11-28T11:45:00.000Z",
+    issue: 9,
+    pr: "javascript:alert(1)",
+  });
+
+  const recent = recentJobs([withoutPr, withPr, unsafePr], RECENT_NOW);
+  assert.equal(recent.find((entry) => entry.issue === 7)?.pr, PR_URL);
+  const old = recent.find((entry) => entry.issue === 8);
+  assert.equal(old?.pr, null, "alte Einträge ohne pr-Feld bleiben gültig");
+  assert.equal(old?.seconds, null, "fehlende Dauer wird null");
+  assert.equal(recent.find((entry) => entry.issue === 9)?.pr, null, "nur http(s)-Links");
+});
+
+test("Collector liest «zuletzt fertig» aus metrics.jsonl im Datenverzeichnis", async () => {
+  const dataDir = tmp();
+  writeFileSync(
+    join(dataDir, "metrics.jsonl"),
+    [
+      metricLine({ t: "2026-11-28T09:00:00.000Z", issue: 1 }), // älter als 60 Minuten
+      "{kaputt",
+      metricLine({ t: "2026-11-28T10:04:00.000Z", issue: 2 }),
+    ].join("\n") + "\n",
+  );
+
+  const source = sourceWith({ inspect: {} }, { dataDir });
+  const overview = await source.overview(NOW);
+  assert.equal(overview.recent.length, 1);
+  assert.equal(overview.recent[0].issue, 2);
+  assert.equal(overview.recent[0].pr, PR_URL);
+});
+
+test("Collector meldet bei mehr laufenden Jobs als Plätzen keine negativen freien Plätze", async () => {
+  const normal: string[] = [];
+  const inspect: Record<string, InspectFixture> = {};
+  for (const issue of [7, 8, 9]) {
+    const name = `sf-acme-widget-${issue}`;
+    normal.push(name);
+    inspect[name] = {
+      labels: { "sf.repo": REPO, "sf.issue": String(issue), "sf.phase": "build", "sf.mode": "new" },
+      running: true,
+      startedAt: "2026-11-28T10:00:00Z",
+    };
+  }
+
+  const source = createDockerSource({
+    dataDir: tmp(),
+    repos: [REPO],
+    maxParallel: 2,
+    pollSeconds: 30,
+    docker: fakeDocker({ normal, inspect }),
+  });
+
+  const overview = await source.overview(NOW);
+  assert.equal(overview.runner.usedSlots, 3);
+  assert.equal(overview.runner.freeSlots, 0);
+});
+
+test("Fixtures zeigen alle vier Phasen und «zuletzt fertig» der letzten 60 Minuten", async () => {
+  const phases = new Set(fixture.jobs.map((job) => job.phase));
+  for (const phase of ["check", "build", "accept", "improve"]) {
+    assert.ok(phases.has(phase), `Phase ${phase} fehlt in der Fixture`);
+  }
+
+  const now = new Date();
+  const overview = await createDemoSource().overview(now);
+  assert.ok(overview.recent.length >= 1, "die Demo liefert «zuletzt fertig»");
+  for (const entry of overview.recent) {
+    const ms = Date.parse(entry.finishedAt ?? "");
+    assert.ok(Number.isFinite(ms), "jeder Eintrag hat einen Zeitpunkt");
+    assert.ok(now.getTime() - ms <= 60 * 60 * 1000, "kein uralter Eintrag");
+    assert.ok(now.getTime() - ms >= -60_000, "kein Eintrag aus ferner Zukunft");
+  }
+  const times = overview.recent.map((entry) => Date.parse(entry.finishedAt ?? ""));
+  assert.deepEqual(times, [...times].sort((a, b) => b - a), "neueste zuerst");
+  assert.equal(
+    overview.runner.usedSlots,
+    overview.jobs.filter((job) => job.container?.running === true).length,
+    "belegte Plätze passen zu den laufenden Jobs",
+  );
+});
+
+test("Oberfläche enthält Phasenfilter und die Kopfzeilen-Felder", async () => {
+  await withDemoServer(async (base) => {
+    const html = await (await fetch(`${base}/`)).text();
+    for (const label of ["Alle", "Prüfung", "Entwicklung", "Abnahme", "Verbesserung"]) {
+      assert.ok(html.includes(label), `Filter ${label} fehlt`);
+    }
+    assert.ok(html.includes("aria-pressed"), "der Filterzustand ist sichtbar");
+    for (const field of ["laufend", "belegt", "frei", "Plätze", "Letzter Tick"]) {
+      assert.ok(html.includes(field), `Kopfzeilen-Feld ${field} fehlt`);
+    }
+    assert.ok(
+      html.includes("grid-template-columns: 1fr"),
+      "Karten sind bei 375 px einspaltig",
+    );
+    assert.ok(html.includes("flex-wrap: wrap"), "die Filter umbrechen");
   });
 });
 

@@ -65,12 +65,20 @@
         display: inline-block; flex: none;
       }
       .dot.offline { background: var(--danger); }
-      .summary { color: var(--muted); font-variant-numeric: tabular-nums; }
+      .summary { color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
       .demo {
         margin-left: auto; font-size: 12px; font-weight: 600; color: var(--build);
         background: var(--build-soft); border: 1px solid color-mix(in srgb, var(--build) 30%, transparent);
         padding: 3px 9px; border-radius: 999px;
       }
+      .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+      .filter {
+        font: inherit; font-size: 13px; font-weight: 600; color: var(--text);
+        background: var(--panel); border: 1px solid var(--border); border-radius: 999px;
+        padding: 6px 12px; cursor: pointer;
+      }
+      .filter[aria-pressed="true"] { color: var(--bg); background: var(--text); border-color: var(--text); }
+      .filter:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
       .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-top: 20px; }
       .card {
         min-width: 0; background: var(--panel); border: 1px solid var(--border);
@@ -175,6 +183,8 @@
         main { padding: 16px 14px 32px; }
         .elapsed { font-size: 20px; }
         .demo { margin-left: 0; }
+        .grid { grid-template-columns: 1fr; }
+        .filters { gap: 6px; }
       }
     </style>
   </head>
@@ -185,6 +195,14 @@
         <span class="summary" id="summary">Lade …</span>
         <span class="demo" id="demo-badge" hidden>Demo-Modus</span>
       </header>
+
+      <nav class="filters" id="filters" aria-label="Nach Phase filtern">
+        <button type="button" class="filter" data-phase="all" aria-pressed="true">Alle</button>
+        <button type="button" class="filter" data-phase="check" aria-pressed="false">Prüfung</button>
+        <button type="button" class="filter" data-phase="build" aria-pressed="false">Entwicklung</button>
+        <button type="button" class="filter" data-phase="accept" aria-pressed="false">Abnahme</button>
+        <button type="button" class="filter" data-phase="improve" aria-pressed="false">Verbesserung</button>
+      </nav>
 
       <section class="grid" id="jobs" aria-live="polite" aria-busy="true"></section>
       <p class="empty" id="empty" hidden>Keine laufenden Jobs.</p>
@@ -285,16 +303,23 @@
           : `${minutes}:${String(seconds).padStart(2, "0")}`;
       }
 
-      function ago(iso) {
+      function ago(iso, now = new Date()) {
         if (!iso) return null;
         const ms = Date.parse(iso);
         if (Number.isNaN(ms)) return null;
-        const seconds = Math.max(0, Math.round((Date.now() - ms) / 1000));
+        const nowMs = now instanceof Date ? now.getTime() : Date.now();
+        const seconds = Math.max(0, Math.round((nowMs - ms) / 1000));
         if (seconds < 5) return "gerade eben";
         if (seconds < 60) return `vor ${seconds} s`;
         if (seconds < 3600) return `vor ${Math.round(seconds / 60)} min`;
         if (seconds < 86400) return `vor ${Math.round(seconds / 3600)} h`;
         return `vor ${Math.round(seconds / 86400)} d`;
+      }
+
+      /** «Letzter Tick vor X»; ohne gültigen Zeitpunkt ein Strich. */
+      function lastTickText(iso, now) {
+        if (typeof iso !== "string" || Number.isNaN(Date.parse(iso))) return "—";
+        return ago(iso, now) ?? "—";
       }
 
       function absoluteTime(iso) {
@@ -378,7 +403,7 @@
               ? "seit längerem keine neuen Events"
               : `seit ${fmtAge(age)} keine neuen Events`;
         } else if (job.lastEventAt) {
-          eventText = `Letztes Event ${ago(job.lastEventAt)}`;
+          eventText = `Letztes Event ${ago(job.lastEventAt, now)}`;
         } else {
           eventText = "Noch kein Event";
         }
@@ -406,7 +431,7 @@
         return article;
       }
 
-      function recentItem(entry) {
+      function recentItem(entry, now) {
         const item = el("li", "recent-item");
         item.append(el("span", "recent-main", `${entry.repo}#${entry.issue}`));
         item.append(
@@ -418,7 +443,7 @@
         }
         const prUrl = safeHref(entry.pr);
         if (prUrl) item.append(link("PR", prUrl));
-        const finished = ago(entry.finishedAt);
+        const finished = ago(entry.finishedAt, now);
         if (finished) item.append(el("span", "recent-meta", finished));
         return item;
       }
@@ -554,6 +579,46 @@
         logRequest += 1;
       });
 
+      // ---------- Filter und Kopfzeile ----------
+      let activePhase = "all";
+      let currentData = null;
+      let currentNow = new Date();
+
+      function updateFilterButtons() {
+        for (const button of document.querySelectorAll(".filter[data-phase]")) {
+          button.setAttribute(
+            "aria-pressed",
+            button.dataset.phase === activePhase ? "true" : "false",
+          );
+        }
+      }
+
+      function renderJobs() {
+        const jobs =
+          currentData && Array.isArray(currentData.jobs) ? currentData.jobs : [];
+        const shown =
+          activePhase === "all" ? jobs : jobs.filter((job) => job.phase === activePhase);
+        const container = document.getElementById("jobs");
+        container.replaceChildren(...shown.map((job) => card(job, currentNow)));
+        container.setAttribute("aria-busy", "false");
+        const empty = document.getElementById("empty");
+        empty.hidden = shown.length > 0;
+        empty.textContent =
+          jobs.length === 0
+            ? "Keine laufenden Jobs."
+            : "Keine laufenden Jobs in dieser Phase.";
+      }
+
+      for (const button of document.querySelectorAll(".filter[data-phase]")) {
+        button.addEventListener("click", () => {
+          const phase = button.dataset.phase;
+          if (typeof phase !== "string") return;
+          activePhase = phase;
+          updateFilterButtons();
+          renderJobs();
+        });
+      }
+
       function render(data) {
         const runner = data.runner ?? {};
         const jobs = Array.isArray(data.jobs) ? data.jobs : [];
@@ -563,24 +628,21 @@
 
         const parsedNow = data.now ? new Date(data.now) : new Date();
         const now = Number.isNaN(parsedNow.getTime()) ? new Date() : parsedNow;
-        const stand = Number.isNaN(now.getTime())
-          ? "—"
-          : now.toLocaleTimeString("de-CH", {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            });
-        document.getElementById("summary").textContent =
-          `${jobs.length} laufend · ${runner.usedSlots ?? 0} belegt · ${runner.freeSlots ?? 0} frei · Stand ${stand}`;
+        currentData = { jobs };
+        currentNow = now;
 
-        const container = document.getElementById("jobs");
-        container.replaceChildren(...jobs.map((job) => card(job, now)));
-        container.setAttribute("aria-busy", "false");
-        document.getElementById("empty").hidden = jobs.length > 0;
+        const running = jobs.filter((job) => job.container?.running !== false).length;
+        const used = Number.isFinite(runner.usedSlots) ? runner.usedSlots : 0;
+        const free = Number.isFinite(runner.freeSlots) ? runner.freeSlots : 0;
+        const max = Number.isFinite(runner.maxParallel) ? runner.maxParallel : 0;
+        document.getElementById("summary").textContent =
+          `${running} laufend · ${used} belegt · ${free} frei von ${max} Plätzen · Letzter Tick ${lastTickText(runner.lastTickAt, now)}`;
+
+        renderJobs();
 
         const list = document.getElementById("recent");
         if (recent.length) {
-          list.replaceChildren(...recent.map(recentItem));
+          list.replaceChildren(...recent.map((entry) => recentItem(entry, now)));
         } else {
           list.replaceChildren(el("li", "empty", "Noch nichts in den letzten 60 Minuten."));
         }

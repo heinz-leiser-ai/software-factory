@@ -344,6 +344,8 @@ const MAX_ERR_BYTES = 4096;
 const MAX_LAST_LOG = 200;
 const MAX_LOG_BYTES = 512 * 1024;
 const MAX_LOG_ERR_BYTES = 64 * 1024;
+const MAX_METRICS_BYTES = 512 * 1024;
+const RECENT_WINDOW_MS = 60 * 60 * 1000;
 const DEFAULT_TAIL = 300;
 const MAX_TAIL = 1000;
 const SAFE_JOB_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
@@ -371,6 +373,91 @@ function ageSeconds(at: string | null, nowMs: number): number | null {
   const ms = Date.parse(at);
   if (Number.isNaN(ms)) return null;
   return Math.max(0, Math.round((nowMs - ms) / 1000));
+}
+
+/** Belegte und freie Plätze; der freie Anteil wird nie negativ. */
+export function computeSlots(
+  maxParallel: number,
+  runningCount: number,
+): { usedSlots: number; freeSlots: number } {
+  const total = Number.isFinite(maxParallel) ? Math.max(0, Math.floor(maxParallel)) : 0;
+  const used = Number.isFinite(runningCount) ? Math.max(0, Math.floor(runningCount)) : 0;
+  return { usedSlots: used, freeSlots: Math.max(0, total - used) };
+}
+
+function metricString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function metricSeconds(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : null;
+}
+
+/** Nur absolute http(s)-Links werden als PR-Link übernommen. */
+function metricPr(value: unknown): string | null {
+  const text = metricString(value);
+  return text && /^https?:\/\//i.test(text) ? text : null;
+}
+
+/**
+ * Wählt aus den Zeilen von `metrics.jsonl` die abgeschlossenen Läufe der letzten
+ * 60 Minuten, neueste zuerst. Einträge ausserhalb des Fensters und beschädigte
+ * Zeilen fallen weg; Einträge ohne `pr` stammen aus älteren Runner-Versionen und
+ * bleiben gültig.
+ *
+ * Der Rand ist inklusiv: genau 60 Minuten alte Einträge zählen noch.
+ */
+export function recentJobs(lines: readonly string[], now: Date | number): RecentJob[] {
+  const nowMs = typeof now === "number" ? now : now.getTime();
+  const cutoff = nowMs - RECENT_WINDOW_MS;
+  const selected: { ms: number; job: RecentJob }[] = [];
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue; // abgeschnittene oder beschädigte Zeile
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+
+    const record = parsed as Record<string, unknown>;
+    const finishedAt = validIso(record.t);
+    const repo = metricString(record.repo);
+    const issue =
+      typeof record.issue === "number" && Number.isInteger(record.issue) && record.issue >= 0
+        ? record.issue
+        : null;
+    const phase = metricString(record.phase);
+    const mode = metricString(record.mode);
+    const status = metricString(record.status);
+    if (!finishedAt || !repo || issue === null || !phase || !mode || !status) continue;
+
+    const ms = Date.parse(finishedAt);
+    if (ms < cutoff || ms > nowMs) continue;
+
+    selected.push({
+      ms,
+      job: {
+        repo,
+        issue,
+        phase,
+        mode,
+        status,
+        seconds: metricSeconds(record.seconds),
+        pr: metricPr(record.pr),
+        finishedAt,
+      },
+    });
+  }
+
+  selected.sort((a, b) => b.ms - a.ms);
+  return selected.map((entry) => entry.job);
 }
 
 /** Eingabe der reinen Gesundheitsableitung; Schwellen sind optional. */
@@ -707,17 +794,19 @@ export function createDockerSource(opts: DockerSourceOptions): LiveSource {
     }
 
     const usedSlots = jobs.filter((job) => job.container?.running === true).length;
+    const slots = computeSlots(opts.maxParallel, usedSlots);
+    const metrics = readLiveFile(join(opts.dataDir, "metrics.jsonl"), MAX_METRICS_BYTES);
     return {
       now: now.toISOString(),
       runner: {
         lastTickAt: null, // Ticket #8 reicht die echten Laufzeitwerte nach.
         pollSeconds: opts.pollSeconds,
         maxParallel: opts.maxParallel,
-        usedSlots,
-        freeSlots: Math.max(0, opts.maxParallel - usedSlots),
+        usedSlots: slots.usedSlots,
+        freeSlots: slots.freeSlots,
       },
       jobs,
-      recent: [], // Ticket #7.
+      recent: metrics ? recentJobs(metrics.split("\n"), now) : [],
     };
   }
 

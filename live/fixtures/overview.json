@@ -4,8 +4,8 @@
     "lastTickAt": "2026-11-28T15:41:52Z",
     "pollSeconds": 60,
     "maxParallel": 4,
-    "usedSlots": 3,
-    "freeSlots": 1
+    "usedSlots": 4,
+    "freeSlots": 0
   },
   "jobs": [
     {
@@ -94,19 +94,38 @@
         "running": true,
         "exitCode": null
       }
+    },
+    {
+      "id": "sf-improve",
+      "repo": "heinz-leiser-ai/software-factory",
+      "issue": 0,
+      "issueUrl": "",
+      "phase": "improve",
+      "mode": "improve",
+      "status": "working",
+      "step": "analyzing",
+      "startedAt": "2026-11-28T15:28:00Z",
+      "elapsedSec": 840,
+      "activity": {
+        "tool": "Read",
+        "detail": "runner/main.ts",
+        "at": "2026-11-28T15:41:40Z"
+      },
+      "lastLog": "Read runner/main.ts",
+      "lastEventAt": "2026-11-28T15:41:40Z",
+      "health": "ok",
+      "lastEventAgeSec": 20,
+      "pr": null,
+      "summary": null,
+      "container": {
+        "name": "sf-improve",
+        "image": "software-factory-job:latest",
+        "running": true,
+        "exitCode": null
+      }
     }
   ],
   "recent": [
-    {
-      "repo": "heinz-leiser-ai/factory-test",
-      "issue": 4,
-      "phase": "build",
-      "mode": "new",
-      "status": "accepted",
-      "seconds": 1260,
-      "pr": "https://github.com/heinz-leiser-ai/factory-test/pull/38",
-      "finishedAt": "2026-11-28T15:30:00Z"
-    },
     {
       "repo": "heinz-leiser-ai/shop",
       "issue": 18,
@@ -116,6 +135,16 @@
       "seconds": 540,
       "pr": null,
       "finishedAt": "2026-11-28T15:37:30Z"
+    },
+    {
+      "repo": "heinz-leiser-ai/factory-test",
+      "issue": 4,
+      "phase": "build",
+      "mode": "new",
+      "status": "accepted",
+      "seconds": 1260,
+      "pr": "https://github.com/heinz-leiser-ai/factory-test/pull/38",
+      "finishedAt": "2026-11-28T15:30:00Z"
     }
   ]
 }
