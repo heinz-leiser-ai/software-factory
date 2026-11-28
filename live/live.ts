@@ -318,6 +318,11 @@ export type DockerSourceOptions = {
   pollSeconds: number;
   /** Injizierbare Docker-Abfrage, damit Tests ohne Docker laufen. */
   docker: (args: string[]) => Promise<string>;
+  /**
+   * Zeitpunkt des letzten abgeschlossenen Runner-Ticks. Der Runner reicht hier
+   * seine Laufzeit-Information nach; ohne Funktion bleibt das Feld `null`.
+   */
+  lastTickAt?: () => string | null;
   staleAfterSeconds?: number;
   quietAfterSeconds?: number;
 };
@@ -799,7 +804,7 @@ export function createDockerSource(opts: DockerSourceOptions): LiveSource {
     return {
       now: now.toISOString(),
       runner: {
-        lastTickAt: null, // Ticket #8 reicht die echten Laufzeitwerte nach.
+        lastTickAt: opts.lastTickAt?.() ?? null,
         pollSeconds: opts.pollSeconds,
         maxParallel: opts.maxParallel,
         usedSlots: slots.usedSlots,

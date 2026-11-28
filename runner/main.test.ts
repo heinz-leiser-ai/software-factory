@@ -5,12 +5,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
+import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, writeJobFile, type Config,
+  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, loadConfig, readJobFile,
+  redact, reworksSinceApproval, setFactoryLogin, startLiveSafe, writeJobFile, type Config,
 } from "./main.ts";
+import { LIVE_DEFAULTS, type LiveSource } from "../live/live.ts";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -19,6 +21,92 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
 });
 const c = (login: string, body: string) => ({ author: { login }, body, createdAt: "2026-11-11T10:00:00Z" });
 const issue = (comments: any[]) => ({ number: 7, title: "T", body: "B", url: "u", labels: [], comments });
+
+// ---------- Live-Server aus dem Runner (Ticket #8) ----------
+
+/** Minimale Quelle; die Tests prüfen den Start, nicht den Collector. */
+const emptySource = (): LiveSource => ({
+  overview(now: Date) {
+    return {
+      now: now.toISOString(),
+      runner: { lastTickAt: null, pollSeconds: 60, maxParallel: 1, usedSlots: 0, freeSlots: 1 },
+      jobs: [],
+      recent: [],
+    };
+  },
+});
+
+async function closeServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve, reject) =>
+    server.close((err) => (err ? reject(err) : resolve())),
+  );
+}
+
+test("loadConfig liefert sichere Live-Defaults", () => {
+  const path = join(tmp(), "config.json");
+  writeFileSync(path, "{}");
+  assert.deepEqual(loadConfig(path).live, { ...LIVE_DEFAULTS });
+});
+
+test("loadConfig merged Teil-Overrides in die Live-Defaults", () => {
+  const path = join(tmp(), "config.json");
+  writeFileSync(path, JSON.stringify({ live: { enabled: true, port: 7400, password: "geheim" } }));
+  assert.deepEqual(loadConfig(path).live, {
+    ...LIVE_DEFAULTS,
+    enabled: true,
+    port: 7400,
+    password: "geheim",
+  });
+});
+
+test("startLiveSafe startet ohne live.enabled keinen Server", async () => {
+  let calls = 0;
+  const server = await startLiveSafe(
+    cfg({ live: { ...LIVE_DEFAULTS } }),
+    emptySource(),
+    async (): Promise<Server> => {
+      calls++;
+      throw new Error("Der Starter darf nicht aufgerufen werden");
+    },
+  );
+  assert.equal(server, null);
+  assert.equal(calls, 0, "ohne live.enabled wird kein Port geöffnet");
+});
+
+test("startLiveSafe bindet mit live.enabled an 127.0.0.1 und den konfigurierten Port", async () => {
+  const server = await startLiveSafe(
+    cfg({ live: { ...LIVE_DEFAULTS, enabled: true, port: 0 } }),
+    emptySource(),
+  );
+  assert.ok(server, "der Server wurde gestartet");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === "object", "der Server hat eine TCP-Adresse");
+    assert.equal(address.address, "127.0.0.1");
+    assert.ok(address.port > 0);
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test("startLiveSafe fängt einen Startfehler ab, protokolliert ihn und beendet den Runner nicht", async () => {
+  const events: string[] = [];
+  const original = console.log;
+  console.log = (message?: unknown) => { events.push(String(message)); };
+  try {
+    const server = await startLiveSafe(
+      cfg({ live: { ...LIVE_DEFAULTS, enabled: true } }),
+      emptySource(),
+      async (): Promise<Server> => { throw new Error("Port belegt"); },
+    );
+    assert.equal(server, null);
+  } finally {
+    console.log = original;
+  }
+  const logged = events.find((entry) => entry.includes('"event":"live:error"'));
+  assert.ok(logged, "der Startfehler wird als live:error protokolliert");
+  assert.ok(logged.includes("Port belegt"));
+});
 
 // ---------- Dateien aus dem Job-Ordner ----------
 

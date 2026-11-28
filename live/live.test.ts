@@ -648,6 +648,18 @@ test("Collector füllt RunnerInfo und liefert ohne Docker leere Listen", async (
   assert.deepEqual(overview.recent, []);
 });
 
+test("Collector übernimmt den letzten Tick aus der injizierten Funktion", async () => {
+  const lastTickAt = () => "2026-11-28T10:04:30.000Z";
+  const source = sourceWith({ inspect: {} }, { lastTickAt });
+  const overview = await source.overview(NOW);
+  assert.equal(overview.runner.lastTickAt, "2026-11-28T10:04:30.000Z");
+
+  await withServer(source, async (base) => {
+    const data = (await (await fetch(`${base}/api/overview`)).json()) as Overview;
+    assert.equal(data.runner.lastTickAt, "2026-11-28T10:04:30.000Z");
+  });
+});
+
 test("Collector liest von claude.jsonl höchstens die letzten 512 KB", async () => {
   const dataDir = tmp();
   const dir = jobDir(dataDir, REPO, 7);

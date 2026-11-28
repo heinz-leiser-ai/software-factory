@@ -16,6 +16,15 @@
     "password": "AUTO",
     "max": 1
   },
+  "live": {
+    "enabled": false,
+    "port": 7350,
+    "allowStop": false,
+    "password": "",
+    "publicUrl": "",
+    "staleAfterSeconds": 600,
+    "quietAfterSeconds": 120
+  },
   "factoryRepo": "AUTO",
   "improve": {
     "everyDays": 0
