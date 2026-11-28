@@ -2,8 +2,16 @@
 // Ausschliesslich node:-Importe, damit das Modul unter Bun und Node läuft.
 // Die Oberfläche liegt unter live/ui/ und nutzt relative URLs.
 
-import { readFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+} from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Konfiguration des Live-Servers; wird auch vom Runner genutzt. */
@@ -108,6 +116,451 @@ export type LiveSource = {
   log?(id: string, tail: number): Promise<LogResponse | null> | LogResponse | null;
 };
 
+// ---------- Sicherer Dateizugriff ----------
+// Dateien im Job-Ordner kommen aus dem Container. Gelesen werden nur normale
+// Dateien (keine Symlinks, Pipes oder Geräte) und höchstens die letzten Bytes.
+
+export type SafeRead = { text: string; mtimeMs: number };
+
+/** Liest eine normale Datei und liefert ihren Inhalt und ihre mtime. */
+export function readLiveFileInfo(path: string, maxBytes = 1_000_000): SafeRead | null {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return null;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return null;
+    const len = Math.min(st.size, Math.max(0, Math.floor(maxBytes)));
+    const start = st.size - len;
+    const buf = Buffer.alloc(len);
+    let off = 0;
+    while (off < len) {
+      const n = readSync(fd, buf, off, len - off, start + off);
+      if (n <= 0) break;
+      off += n;
+    }
+    return { text: buf.subarray(0, off).toString("utf8"), mtimeMs: st.mtimeMs };
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Wie readLiveFileInfo, aber nur der Text; `null` bei Links, Pipes und Fehlern. */
+export function readLiveFile(path: string, maxBytes = 1_000_000): string | null {
+  return readLiveFileInfo(path, maxBytes)?.text ?? null;
+}
+
+// ---------- Redaction ----------
+// Alles, was in API-Antworten oder in die Oberfläche geht, läuft hier durch.
+// Tokens, Header und Zugangsdaten werden ersetzt, nie weitergereicht.
+
+const REDACTED = "[Zugangsdaten entfernt]";
+
+export function redact(text: string): string {
+  return text
+    .replace(/sk-ant-[A-Za-z0-9_-]+/g, REDACTED)
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, REDACTED)
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, REDACTED)
+    .replace(
+      /\b(GH_TOKEN|GITHUB_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=\S+/g,
+      `$1=${REDACTED}`,
+    )
+    .replace(/(ANTHROPIC_[A-Z0-9_]+)=[^\r\n]*/g, `$1=${REDACTED}`)
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, `$1 ${REDACTED}`)
+    .replace(/\b(Authorization\s*:\s*)[^\r\n]+/gi, `$1${REDACTED}`);
+}
+
+/** Redigiert jedes String-Feld einer JSON-fähigen Struktur, ohne sie zu verändern. */
+function redactDeep<T>(value: T): T {
+  if (typeof value === "string") return redact(value) as unknown as T;
+  if (Array.isArray(value)) return value.map((entry) => redactDeep(entry)) as unknown as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) out[key] = redactDeep(entry);
+    return out as T;
+  }
+  return value;
+}
+
+// ---------- Parser für claude.jsonl ----------
+// Stream-JSON von `claude -p`: eine JSON-Zeile pro Event. Es werden nur
+// vollständige Zeilen gelesen; eine abgeschnittene letzte Zeile fällt weg.
+
+export type ClaudeLogSummary = {
+  activity: Activity | null;
+  lastEventAt: string | null;
+  lastLog: string | null;
+};
+
+const MAX_DETAIL = 120;
+
+function collapse(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function detailOf(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const record = input as Record<string, unknown>;
+  for (const key of ["file_path", "command", "path", "pattern", "query", "url", "description"]) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim()) {
+      return collapse(value).slice(0, MAX_DETAIL);
+    }
+  }
+  return undefined;
+}
+
+function lastToolUse(event: Record<string, unknown>): { name: string; detail?: string } | null {
+  const message = event.message;
+  if (!message || typeof message !== "object") return null;
+  const content = (message as Record<string, unknown>).content;
+  if (!Array.isArray(content)) return null;
+  let found: { name: string; detail?: string } | null = null;
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const use = block as Record<string, unknown>;
+    if (use.type !== "tool_use") continue;
+    const name = typeof use.name === "string" ? use.name : "Tool";
+    const detail = detailOf(use.input);
+    found = detail ? { name, detail } : { name };
+  }
+  return found;
+}
+
+/**
+ * Liest das Event-Log eines oder mehrerer `claude -p`-Läufe.
+ * Ein neues Event nach einem `result` oder eine neue `session_id` beginnt
+ * einen neuen Lauf; die Aktivität gilt für den aktuellen Lauf.
+ */
+export function parseClaudeJsonl(text: string, fallbackAt: string | null = null): ClaudeLogSummary {
+  let activity: Activity | null = null;
+  let lastTimestamp: string | null = null;
+  let sawResult = false;
+  let currentSession: string | null = null;
+  let sawCompleteEvent = false;
+
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+
+    let event: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      event = parsed as Record<string, unknown>;
+    } catch {
+      continue; // abgeschnittene oder beschädigte Zeile
+    }
+
+    sawCompleteEvent = true;
+    const type = typeof event.type === "string" ? event.type : "";
+    const session = typeof event.session_id === "string" ? event.session_id : null;
+    const timestamp = typeof event.timestamp === "string" ? event.timestamp : null;
+
+    if (session && currentSession !== null && session !== currentSession) {
+      activity = null;
+      sawResult = false;
+    }
+    if (type !== "result" && sawResult) {
+      activity = null;
+      sawResult = false;
+    }
+    if (session) currentSession = session;
+    if (type === "result") sawResult = true;
+    if (timestamp) lastTimestamp = timestamp;
+
+    if (type === "assistant") {
+      const use = lastToolUse(event);
+      if (use) {
+        activity = {
+          tool: redact(use.name),
+          ...(use.detail ? { detail: redact(use.detail) } : {}),
+          at: timestamp ?? fallbackAt ?? lastTimestamp ?? new Date(0).toISOString(),
+        };
+      }
+    }
+  }
+
+  const lastEventAt = lastTimestamp ?? (sawCompleteEvent ? fallbackAt : null);
+  const lastLog = activity
+    ? redact(`${activity.tool}${activity.detail ? ` ${activity.detail}` : ""}`)
+    : null;
+  return { activity, lastEventAt, lastLog };
+}
+
+// ---------- Collector: echte Jobs aus Docker und Job-Ordnern ----------
+
+export type DockerSourceOptions = {
+  /** Wurzel der Job-Ordner und Metriken. */
+  dataDir: string;
+  /** Allowlist der Repos; nur diese Job-Ordner werden gelesen. */
+  repos: string[];
+  /** Repo des Verbesserungslaufs (`sf.improve=1`). */
+  factoryRepo?: string;
+  maxParallel: number;
+  pollSeconds: number;
+  /** Injizierbare Docker-Abfrage, damit Tests ohne Docker laufen. */
+  docker: (args: string[]) => Promise<string>;
+  staleAfterSeconds?: number;
+  quietAfterSeconds?: number;
+};
+
+type DockerInspect = {
+  Name?: string;
+  Config?: { Labels?: Record<string, string>; Image?: string };
+  State?: { Running?: boolean; StartedAt?: string; ExitCode?: number };
+};
+
+type JobStatusFile = {
+  status?: unknown;
+  step?: unknown;
+  phase?: unknown;
+  summary?: unknown;
+  question?: unknown;
+  pr?: unknown;
+  unresolved?: unknown;
+};
+
+const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const MAX_JSONL_BYTES = 512 * 1024;
+const MAX_ERR_BYTES = 4096;
+const MAX_LAST_LOG = 200;
+
+function validRepo(repo: string): boolean {
+  if (!REPO_PATTERN.test(repo)) return false;
+  return repo.split("/").every((part) => part !== "." && part !== "..");
+}
+
+function optionalString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function validIso(value: unknown): string | null {
+  return typeof value === "string" && !Number.isNaN(Date.parse(value)) ? value : null;
+}
+
+function ageSeconds(at: string | null, nowMs: number): number | null {
+  if (!at) return null;
+  const ms = Date.parse(at);
+  if (Number.isNaN(ms)) return null;
+  return Math.max(0, Math.round((nowMs - ms) / 1000));
+}
+
+function healthOf(
+  running: boolean,
+  lastEventAt: string | null,
+  nowMs: number,
+  opts: DockerSourceOptions,
+): Health {
+  // Die feinen Schwellen sind Ticket #5; hier zählt nur die korrekte Grundform.
+  if (!running) return "exited";
+  const age = ageSeconds(lastEventAt, nowMs);
+  if (age === null) return "no-events";
+  const quiet = opts.quietAfterSeconds ?? LIVE_DEFAULTS.quietAfterSeconds;
+  const stale = opts.staleAfterSeconds ?? LIVE_DEFAULTS.staleAfterSeconds;
+  if (age < quiet) return "ok";
+  if (age < stale) return "quiet";
+  return "stale";
+}
+
+async function dockerNames(
+  docker: (args: string[]) => Promise<string>,
+  filter: string,
+): Promise<string[]> {
+  try {
+    const out = await docker(["ps", "-a", "--filter", filter, "--format", "{{.Names}}"]);
+    return out.split("\n").map((name) => name.trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function dockerInspect(
+  docker: (args: string[]) => Promise<string>,
+  name: string,
+): Promise<DockerInspect | null> {
+  try {
+    const parsed: unknown = JSON.parse(await docker(["inspect", name]));
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const first = parsed[0];
+    return first && typeof first === "object" ? (first as DockerInspect) : null;
+  } catch {
+    return null;
+  }
+}
+
+function readStatusFile(dir: string): JobStatusFile {
+  const raw = readLiveFile(join(dir, "status.json"), 200_000);
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as JobStatusFile)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function lastLine(text: string | null): string | null {
+  if (!text) return null;
+  const lines = text.split("\n").map((entry) => entry.trim()).filter(Boolean);
+  const last = lines.length > 0 ? lines[lines.length - 1] : "";
+  return last ? redact(collapse(last).slice(0, MAX_LAST_LOG)) : null;
+}
+
+function containerInfo(
+  name: string,
+  info: DockerInspect,
+): { name: string; image?: string; running: boolean; exitCode: number | null } {
+  return {
+    name,
+    ...(info.Config?.Image ? { image: info.Config.Image } : {}),
+    running: info.State?.Running === true,
+    exitCode: typeof info.State?.ExitCode === "number" ? info.State.ExitCode : null,
+  };
+}
+
+function regularJob(
+  name: string,
+  info: DockerInspect,
+  nowMs: number,
+  opts: DockerSourceOptions,
+): JobView | null {
+  const labels = info.Config?.Labels ?? {};
+  const repo = optionalString(labels["sf.repo"]) ?? "";
+  if (!validRepo(repo) || !opts.repos.includes(repo)) return null;
+
+  const issue = Number(labels["sf.issue"]);
+  if (!Number.isInteger(issue) || issue <= 0) return null;
+
+  const running = info.State?.Running === true;
+  const dir = join(opts.dataDir, "jobs", `${repo.replace("/", "__")}__${issue}`);
+  const status = readStatusFile(dir);
+  const jsonl = readLiveFileInfo(join(dir, "claude.jsonl"), MAX_JSONL_BYTES);
+  const parsed = parseClaudeJsonl(
+    jsonl?.text ?? "",
+    jsonl ? new Date(jsonl.mtimeMs).toISOString() : null,
+  );
+  const errTail = lastLine(readLiveFile(join(dir, "claude.err"), MAX_ERR_BYTES));
+
+  const startedAt =
+    validIso(info.State?.StartedAt) ?? new Date(nowMs).toISOString();
+  const startedMs = Date.parse(startedAt);
+  const elapsedSec = Number.isNaN(startedMs)
+    ? 0
+    : Math.max(0, Math.round((nowMs - startedMs) / 1000));
+
+  const phase = optionalString(status.phase) ?? optionalString(labels["sf.phase"]) ?? "build";
+  const mode = optionalString(labels["sf.mode"]) ?? "new";
+  const summary = optionalString(status.summary) ?? optionalString(status.question);
+  const statusText = optionalString(status.status);
+  const stepText = optionalString(status.step);
+  const pr = optionalString(status.pr);
+  const lastEventAt = parsed.lastEventAt;
+
+  return {
+    id: name,
+    repo,
+    issue,
+    issueUrl: `https://github.com/${repo}/issues/${issue}`,
+    phase: redact(phase),
+    mode: redact(mode),
+    status: statusText ? redact(statusText) : null,
+    step: stepText ? redact(stepText) : null,
+    startedAt,
+    elapsedSec,
+    activity: parsed.activity,
+    lastLog: parsed.lastLog ?? errTail,
+    lastEventAt,
+    health: healthOf(running, lastEventAt, nowMs, opts),
+    lastEventAgeSec: ageSeconds(lastEventAt, nowMs),
+    pr: pr ? redact(pr) : null,
+    summary: summary ? redact(summary) : null,
+    container: containerInfo(name, info),
+  };
+}
+
+function improveJob(
+  name: string,
+  info: DockerInspect,
+  nowMs: number,
+  opts: DockerSourceOptions,
+): JobView {
+  const running = info.State?.Running === true;
+  const startedAt = validIso(info.State?.StartedAt) ?? new Date(nowMs).toISOString();
+  const startedMs = Date.parse(startedAt);
+  const elapsedSec = Number.isNaN(startedMs)
+    ? 0
+    : Math.max(0, Math.round((nowMs - startedMs) / 1000));
+
+  return {
+    id: "sf-improve",
+    repo: opts.factoryRepo ?? "",
+    issue: 0,
+    issueUrl: "",
+    phase: "improve",
+    mode: "improve",
+    status: null,
+    step: null,
+    startedAt,
+    elapsedSec,
+    activity: null,
+    lastLog: null,
+    lastEventAt: null,
+    health: healthOf(running, null, nowMs, opts),
+    lastEventAgeSec: null,
+    pr: null,
+    summary: null,
+    container: containerInfo(name, info),
+  };
+}
+
+/**
+ * Erzeugt eine `LiveSource`, die echte Container und Job-Ordner liest.
+ * Die Docker-Abfrage ist injiziert; ohne Docker (Tests) liefert sie leere Listen.
+ */
+export function createDockerSource(opts: DockerSourceOptions): LiveSource {
+  return {
+    async overview(now: Date): Promise<Overview> {
+      const nowMs = now.getTime();
+      const jobs: JobView[] = [];
+
+      for (const name of await dockerNames(opts.docker, "label=software-factory=1")) {
+        const info = await dockerInspect(opts.docker, name);
+        if (!info) continue;
+        const job = regularJob(name, info, nowMs, opts);
+        if (job) jobs.push(job);
+      }
+
+      for (const name of await dockerNames(opts.docker, "label=sf.improve=1")) {
+        const info = await dockerInspect(opts.docker, name);
+        if (!info) continue;
+        jobs.push(improveJob(name, info, nowMs, opts));
+      }
+
+      const usedSlots = jobs.filter((job) => job.container?.running === true).length;
+      return {
+        now: now.toISOString(),
+        runner: {
+          lastTickAt: null, // Ticket #8 reicht die echten Laufzeitwerte nach.
+          pollSeconds: opts.pollSeconds,
+          maxParallel: opts.maxParallel,
+          usedSlots,
+          freeSlots: Math.max(0, opts.maxParallel - usedSlots),
+        },
+        jobs,
+        recent: [], // Ticket #7.
+      };
+    },
+  };
+}
+
 const UI_INDEX = fileURLToPath(new URL("./ui/index.html", import.meta.url));
 
 function sendText(
@@ -124,7 +577,7 @@ function sendText(
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  sendText(res, status, JSON.stringify(body), "application/json; charset=utf-8");
+  sendText(res, status, JSON.stringify(redactDeep(body)), "application/json; charset=utf-8");
 }
 
 /**
