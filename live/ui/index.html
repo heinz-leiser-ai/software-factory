@@ -96,6 +96,7 @@
       }
       .note { margin: 8px 0 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
       .meta { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 10px; color: var(--muted); font-size: 12px; }
+      .event-warn { color: var(--warn); font-weight: 600; }
       .health { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
       .health .dot { width: 7px; height: 7px; background: currentColor; }
       .health-ok { color: var(--ok); }
@@ -176,7 +177,7 @@
         ok: "OK",
         quiet: "Ruhig",
         stale: "Veraltet",
-        "no-events": "Keine Events",
+        "no-events": "Noch kein Log",
         exited: "Beendet",
       };
 
@@ -232,7 +233,28 @@
           : new Date(ms).toLocaleString("de-CH", { dateStyle: "short", timeStyle: "medium" });
       }
 
-      function card(job) {
+      /** Dauer kurz und ohne Präposition, z. B. «4 min» oder «35 s». */
+      function fmtAge(seconds) {
+        const total = Math.max(0, Math.round(Number(seconds) || 0));
+        if (total < 60) return `${total} s`;
+        if (total < 3600) return `${Math.round(total / 60)} min`;
+        if (total < 86400) return `${Math.round(total / 3600)} h`;
+        return `${Math.round(total / 86400)} d`;
+      }
+
+      /** Alter des letzten Events in Sekunden; der Server liefert es bereits mit. */
+      function eventAgeSec(job, now) {
+        if (typeof job.lastEventAgeSec === "number" && Number.isFinite(job.lastEventAgeSec)) {
+          return job.lastEventAgeSec;
+        }
+        if (job.lastEventAt) {
+          const ms = Date.parse(job.lastEventAt);
+          if (!Number.isNaN(ms)) return Math.max(0, Math.round((now.getTime() - ms) / 1000));
+        }
+        return null;
+      }
+
+      function card(job, now) {
         const article = el("article", "card");
 
         const head = el("div", "card-head");
@@ -276,10 +298,20 @@
         health.append(healthDot, document.createTextNode(healthLabel[job.health] ?? job.health));
         meta.append(health);
 
-        const eventText = job.lastEventAt
-          ? `Letztes Event ${ago(job.lastEventAt)}`
-          : "Noch kein Event";
-        const event = el("span", "event", eventText);
+        const stalled = job.health === "quiet" || job.health === "stale";
+        let eventText;
+        if (stalled) {
+          const age = eventAgeSec(job, now);
+          eventText =
+            age === null
+              ? "seit längerem keine neuen Events"
+              : `seit ${fmtAge(age)} keine neuen Events`;
+        } else if (job.lastEventAt) {
+          eventText = `Letztes Event ${ago(job.lastEventAt)}`;
+        } else {
+          eventText = "Noch kein Event";
+        }
+        const event = el("span", stalled ? "event event-warn" : "event", eventText);
         if (job.lastEventAt) event.title = absoluteTime(job.lastEventAt);
         meta.append(event);
         article.append(meta);
@@ -324,7 +356,8 @@
 
         document.getElementById("demo-badge").hidden = !data.demo;
 
-        const now = data.now ? new Date(data.now) : new Date();
+        const parsedNow = data.now ? new Date(data.now) : new Date();
+        const now = Number.isNaN(parsedNow.getTime()) ? new Date() : parsedNow;
         const stand = Number.isNaN(now.getTime())
           ? "—"
           : now.toLocaleTimeString("de-CH", {
@@ -336,7 +369,7 @@
           `${jobs.length} laufend · ${runner.usedSlots ?? 0} belegt · ${runner.freeSlots ?? 0} frei · Stand ${stand}`;
 
         const container = document.getElementById("jobs");
-        container.replaceChildren(...jobs.map(card));
+        container.replaceChildren(...jobs.map((job) => card(job, now)));
         container.setAttribute("aria-busy", "false");
         document.getElementById("empty").hidden = jobs.length > 0;
 

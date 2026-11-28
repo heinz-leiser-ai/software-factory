@@ -351,20 +351,35 @@ function ageSeconds(at: string | null, nowMs: number): number | null {
   return Math.max(0, Math.round((nowMs - ms) / 1000));
 }
 
-function healthOf(
-  running: boolean,
-  lastEventAt: string | null,
-  nowMs: number,
-  opts: DockerSourceOptions,
-): Health {
-  // Die feinen Schwellen sind Ticket #5; hier zählt nur die korrekte Grundform.
-  if (!running) return "exited";
-  const age = ageSeconds(lastEventAt, nowMs);
-  if (age === null) return "no-events";
-  const quiet = opts.quietAfterSeconds ?? LIVE_DEFAULTS.quietAfterSeconds;
-  const stale = opts.staleAfterSeconds ?? LIVE_DEFAULTS.staleAfterSeconds;
-  if (age < quiet) return "ok";
-  if (age < stale) return "quiet";
+/** Eingabe der reinen Gesundheitsableitung; Schwellen sind optional. */
+export type HealthInput = {
+  running: boolean;
+  lastEventAt: string | null;
+  quietAfterSeconds?: number;
+  staleAfterSeconds?: number;
+  now: Date | number;
+};
+
+/**
+ * Leitet den Gesundheitszustand eines Jobs allein aus Laufzeit, letztem Event
+ * und Schwellen ab. Reine Funktion ohne Seiteneffekte.
+ *
+ * `!running` → `exited`; kein gültiges Event → `no-events`;
+ * Alter < quiet → `ok`; Alter < stale → `quiet`; sonst `stale`.
+ */
+export function healthOf(input: HealthInput): Health {
+  if (!input.running) return "exited";
+
+  const nowMs = typeof input.now === "number" ? input.now : input.now.getTime();
+  const eventMs =
+    input.lastEventAt === null ? Number.NaN : Date.parse(input.lastEventAt);
+  if (Number.isNaN(eventMs)) return "no-events";
+
+  const ageMs = Math.max(0, nowMs - eventMs);
+  const quiet = input.quietAfterSeconds ?? LIVE_DEFAULTS.quietAfterSeconds;
+  const stale = input.staleAfterSeconds ?? LIVE_DEFAULTS.staleAfterSeconds;
+  if (ageMs < quiet * 1000) return "ok";
+  if (ageMs < stale * 1000) return "quiet";
   return "stale";
 }
 
@@ -478,7 +493,13 @@ function regularJob(
     activity: parsed.activity,
     lastLog: parsed.lastLog ?? errTail,
     lastEventAt,
-    health: healthOf(running, lastEventAt, nowMs, opts),
+    health: healthOf({
+      running,
+      lastEventAt,
+      quietAfterSeconds: opts.quietAfterSeconds,
+      staleAfterSeconds: opts.staleAfterSeconds,
+      now: nowMs,
+    }),
     lastEventAgeSec: ageSeconds(lastEventAt, nowMs),
     pr: pr ? redact(pr) : null,
     summary: summary ? redact(summary) : null,
@@ -513,7 +534,13 @@ function improveJob(
     activity: null,
     lastLog: null,
     lastEventAt: null,
-    health: healthOf(running, null, nowMs, opts),
+    health: healthOf({
+      running,
+      lastEventAt: null,
+      quietAfterSeconds: opts.quietAfterSeconds,
+      staleAfterSeconds: opts.staleAfterSeconds,
+      now: nowMs,
+    }),
     lastEventAgeSec: null,
     pr: null,
     summary: null,
