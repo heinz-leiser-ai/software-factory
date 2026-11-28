@@ -22,6 +22,6 @@
 
 ## Befehle
 
-- Tests: `node --test runner/main.test.ts`
+- Tests: `node --test runner/main.test.ts live/live.test.ts`
 - Demo: `node live/demo.mjs` (Port über `PORT`, Standard 3000)
 - Auf dem Server: `factory-rollout` (pull, Image bauen, Dienst neu starten)

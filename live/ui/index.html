@@ -350,18 +350,18 @@
         return null;
       }
 
+      /** Einheitlicher Titel für Karte und Log-Drawer. */
+      function jobTitle(job) {
+        if (job.mode === "improve") return "Verbesserungslauf";
+        const repoName = typeof job.repo === "string" && job.repo.length > 0 ? job.repo : null;
+        return repoName && job.issue > 0 ? `${repoName}#${job.issue}` : repoName ?? "Job";
+      }
+
       function card(job, now) {
         const article = el("article", "card");
 
         const head = el("div", "card-head");
-        const repoName = typeof job.repo === "string" && job.repo.length > 0 ? job.repo : null;
-        const title =
-          job.mode === "improve"
-            ? "Verbesserungslauf"
-            : repoName && job.issue > 0
-              ? `${repoName}#${job.issue}`
-              : repoName ?? "Job";
-        head.append(el("span", "repo", title));
+        head.append(el("span", "repo", jobTitle(job)));
         head.append(
           el("span", `phase phase-${phaseKey(job.phase)}`, phaseLabel[job.phase] ?? job.phase),
         );
@@ -454,14 +454,6 @@
       const logStatus = document.getElementById("log-status");
       let logRequest = 0;
 
-      function jobTitle(job) {
-        if (job.mode === "improve") return "Verbesserungslauf";
-        if (typeof job.repo === "string" && job.repo && job.issue > 0) {
-          return `${job.repo}#${job.issue}`;
-        }
-        return "Job";
-      }
-
       /** Nur in der Nähe des Endes bleibt die Ansicht beim Nachladen unten. */
       function nearBottom(node) {
         return node.scrollHeight - node.scrollTop - node.clientHeight <= 40;
@@ -477,16 +469,11 @@
         }
       }
 
-      function renderLogChunk(blockId, preId, noteId, chunk, fallbackLines) {
+      function renderLogChunk(blockId, preId, noteId, chunk) {
         const block = document.getElementById(blockId);
         const pre = document.getElementById(preId);
         const note = document.getElementById(noteId);
-        const lines =
-          chunk && Array.isArray(chunk.lines)
-            ? chunk.lines
-            : Array.isArray(fallbackLines)
-              ? fallbackLines
-              : [];
+        const lines = chunk && Array.isArray(chunk.lines) ? chunk.lines : [];
         pre.textContent = lines.map((entry) => String(entry)).join("\n");
         let noteText = chunk && typeof chunk.note === "string" ? chunk.note : "";
         if (lines.length === 0 && !noteText) noteText = "Keine Zeilen.";
@@ -559,8 +546,8 @@
 
           logStatus.textContent =
             data && data.truncated ? "Log geladen (gekürzt)." : "Log geladen.";
-          renderLogChunk("log-jsonl-block", "log-jsonl", "log-jsonl-note", data.jsonl, data.lines);
-          renderLogChunk("log-err-block", "log-err", "log-err-note", data.err, []);
+          renderLogChunk("log-jsonl-block", "log-jsonl", "log-jsonl-note", data.jsonl);
+          renderLogChunk("log-err-block", "log-err", "log-err-note", data.err);
           if (stick) logBody.scrollTop = logBody.scrollHeight;
         } catch {
           if (requestId !== logRequest) return;
