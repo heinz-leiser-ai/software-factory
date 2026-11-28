@@ -5,7 +5,7 @@
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { buildLogResponse, readLiveFileInfo, startLiveServer } from "./live.ts";
+import { buildLogResponse, computeSlots, readLiveFileInfo, startLiveServer } from "./live.ts";
 
 const fixture = JSON.parse(
   readFileSync(new URL("./fixtures/overview.json", import.meta.url), "utf8"),
@@ -43,10 +43,19 @@ function buildOverview(base, now) {
     };
   });
 
-  const recent = base.recent.map((entry) => ({
-    ...entry,
-    finishedAt: shift(entry.finishedAt, offsetMs),
-  }));
+  const recent = base.recent
+    .map((entry) => ({
+      ...entry,
+      finishedAt: shift(entry.finishedAt, offsetMs),
+    }))
+    .filter((entry) => {
+      const ms = typeof entry.finishedAt === "string" ? Date.parse(entry.finishedAt) : Number.NaN;
+      return Number.isFinite(ms) && ms >= now.getTime() - 60 * 60 * 1000;
+    })
+    .sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt));
+
+  const usedSlots = jobs.filter((job) => job.container?.running === true).length;
+  const { freeSlots } = computeSlots(base.runner.maxParallel, usedSlots);
 
   return {
     now: now.toISOString(),
@@ -54,6 +63,8 @@ function buildOverview(base, now) {
     runner: {
       ...base.runner,
       lastTickAt: shift(base.runner.lastTickAt, offsetMs),
+      usedSlots,
+      freeSlots,
     },
     jobs,
     recent,

@@ -228,3 +228,19 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
 });
+
+test("Metrik-Eintrag enthält den PR-Link, sonst null", async () => {
+  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
+  const withPr = await finishRun("build", {
+    "status.json": '{"status":"accepting","pr":"https://x/pull/1"}',
+    "verify.json": verify,
+    "claude.jsonl": result(),
+  });
+  assert.equal(withPr.metric.pr, "https://x/pull/1");
+
+  const withoutPr = await finishRun("check", {
+    "status.json": '{"status":"approved"}',
+    "claude.jsonl": result(),
+  });
+  assert.equal(withoutPr.metric.pr, null);
+});
