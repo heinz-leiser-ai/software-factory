@@ -196,6 +196,67 @@ test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
   assert.ok(plain.includes(":4001 {"));
 });
 
+// ---------- Caddy: Live-Route (Ticket #9) ----------
+
+const PREVIEW_HASH = "$2a$14$previewHASH0123456789abcdefghijklmnopqrstuv";
+const LIVE_HASH = "$2a$14$liveHASH0123456789abcdefghijklmnopqrstuvwxyz";
+
+const liveCfg = (extra: Partial<Config> = {}): Config => cfg({
+  preview: { host: "1.2.3.4", domain: "factory.example.com", password: "preview-geheim" },
+  live: { ...LIVE_DEFAULTS, enabled: true, port: 7350, password: "live-geheim" },
+  ...extra,
+});
+
+test("Caddy: aktiver Live-Leitstand ergänzt eine geschützte Route handle_path /live/*", () => {
+  const out = caddyConfig(liveCfg(), [1], PREVIEW_HASH, LIVE_HASH);
+  assert.ok(out.includes("route {"), "die Live-Routen liegen in einem route-Block");
+  assert.ok(out.includes("redir /live /live/ 308"), "/live leitet ohne Schrägstrich auf /live/ um");
+  assert.ok(out.includes("handle_path /live/*"), "der Live-Pfad wird weitergeleitet");
+  assert.ok(out.includes("reverse_proxy 127.0.0.1:7350"), "Ziel ist der lokale Live-Server");
+  assert.ok(out.includes(`factory ${LIVE_HASH}`), "die Live-Route hat eine eigene Basic Auth mit dem Live-Hash");
+});
+
+test("Caddy: Live-Routen greifen vor dem respond-Fallback", () => {
+  const out = caddyConfig(liveCfg(), [1], PREVIEW_HASH, LIVE_HASH);
+  const fallback = out.indexOf('respond "Software Factory');
+  assert.ok(fallback >= 0, "der respond-Fallback bleibt erhalten");
+  assert.ok(out.indexOf("redir /live /live/ 308") < fallback);
+  assert.ok(out.indexOf("handle_path /live/*") < fallback);
+});
+
+test("Caddy: Live-Hash und Preview-Hash bleiben getrennt", () => {
+  const out = caddyConfig(liveCfg(), [1], PREVIEW_HASH, LIVE_HASH);
+  assert.notEqual(PREVIEW_HASH, LIVE_HASH);
+  assert.ok(out.includes(`factory ${PREVIEW_HASH}`), "der Preview-Block nutzt den Preview-Hash");
+  assert.ok(out.includes(`factory ${LIVE_HASH}`), "die Live-Route nutzt den Live-Hash");
+});
+
+test("Caddy: ohne live.enabled, ohne Passwort oder ohne Domain entsteht keine Live-Route", () => {
+  const disabled = caddyConfig(liveCfg({ live: { ...LIVE_DEFAULTS, enabled: false, password: "live-geheim" } }), [1], PREVIEW_HASH, LIVE_HASH);
+  const noPassword = caddyConfig(liveCfg({ live: { ...LIVE_DEFAULTS, enabled: true, port: 7350, password: "" } }), [1], PREVIEW_HASH, LIVE_HASH);
+  const noDomain = caddyConfig(cfg({
+    preview: { host: "1.2.3.4", password: "preview-geheim" },
+    live: { ...LIVE_DEFAULTS, enabled: true, password: "live-geheim" },
+  }), [1], PREVIEW_HASH, LIVE_HASH);
+  for (const [name, out] of [["ohne enabled", disabled], ["ohne Passwort", noPassword], ["ohne Domain", noDomain]] as const) {
+    assert.ok(!out.includes("/live"), `${name}: keine Live-Route`);
+    assert.ok(!out.includes(LIVE_HASH), `${name}: kein Live-Hash`);
+  }
+});
+
+test("Caddy: Aufruf mit drei Argumenten enthält keine Live-Route (alter Vertrag)", () => {
+  const out = caddyConfig(liveCfg(), [1], PREVIEW_HASH);
+  assert.ok(!out.includes("/live"));
+  assert.ok(!out.includes("route {"));
+  assert.ok(out.includes('factory.example.com {\n  respond "Software Factory: Vorschauen laufen auf eigenen Ports." 200\n}'));
+});
+
+test("Caddy: Preview-Blöcke und Ports bleiben mit Live-Route unverändert", () => {
+  const withLive = caddyConfig(liveCfg(), [1, 2], PREVIEW_HASH, LIVE_HASH);
+  assert.ok(withLive.includes(`factory.example.com:4001 {\n  basic_auth {\n    factory ${PREVIEW_HASH}\n  }\n  reverse_proxy 127.0.0.1:5001\n}`));
+  assert.ok(withLive.includes(`factory.example.com:4002 {\n  basic_auth {\n    factory ${PREVIEW_HASH}\n  }\n  reverse_proxy 127.0.0.1:5002\n}`));
+});
+
 // ---------- factory-verify ----------
 
 const VERIFY = join(import.meta.dirname, "..", "image", "bin", "factory-verify");

@@ -518,7 +518,8 @@ async function finish(cfg: Config, c: Container, reason?: string) {
 const CADDYFILE = "/etc/software-factory/Caddyfile";
 const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mit Passwort)
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
-let caddyHash: string | null = null;
+let caddyHash: string | null = null; // bcrypt für die Vorschauen (Preview-Passwort)
+let caddyLiveHash: string | null = null; // eigener bcrypt für den Live-Leitstand
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
 const previewNoticePosted = new Set<string>();
 
@@ -538,20 +539,55 @@ async function listPreviews(): Promise<Preview[]> {
 export const previewLink = (cfg: Config, slot: number) =>
   cfg.preview?.domain ? `https://${cfg.preview.domain}:${PREVIEW_PORT(slot)}` : `http://${cfg.preview?.host}:${PREVIEW_PORT(slot)}`;
 
-export function caddyConfig(cfg: Config, slots: number[], hash: string): string {
+/** Soll der Live-Leitstand über den Domain-Block erreichbar sein? Nur mit Domain, aktiv und Passwort. */
+const liveRouteWanted = (cfg: Config) =>
+  !!cfg.preview?.domain && cfg.live?.enabled === true && !!cfg.live.password;
+
+/**
+ * Domain-Block der Haupt-Domain. Der Live-Leitstand liegt unter /live und bekommt
+ * eine eigene Basic Auth. Die Live-Routen stehen in einem `route`-Block, damit sie
+ * unabhängig von der Caddy-Direktiven-Sortierung vor dem respond-Fallback greifen.
+ */
+function domainBlock(cfg: Config, domain: string, liveHash?: string): string {
+  const notice = `respond "Software Factory: Vorschauen laufen auf eigenen Ports." 200`;
+  if (!liveHash || !liveRouteWanted(cfg)) return `${domain} {\n  ${notice}\n}`;
+  const port = cfg.live?.port ?? 7350;
+  return [
+    `${domain} {`,
+    `  route {`,
+    `    redir /live /live/ 308`,
+    `    handle_path /live/* {`,
+    `      basic_auth {`,
+    `        factory ${liveHash}`,
+    `      }`,
+    `      reverse_proxy 127.0.0.1:${port}`,
+    `    }`,
+    `    ${notice}`,
+    `  }`,
+    `}`,
+  ].join("\n");
+}
+
+export function caddyConfig(cfg: Config, slots: number[], hash: string, liveHash?: string): string {
   const domain = cfg.preview?.domain;
   // Mit Domain holt Caddy selbst ein Zertifikat (Ports 80 und 443 müssen erreichbar sein). Ohne Domain nur HTTP.
   const global = domain ? `{\n  admin localhost:2019\n}` : `{\n  auto_https off\n  admin localhost:2019\n}`;
   const blocks = slots.map((slot) =>
     `${domain ? `${domain}:${PREVIEW_PORT(slot)}` : `:${PREVIEW_PORT(slot)}`} {\n  basic_auth {\n    factory ${hash}\n  }\n  reverse_proxy 127.0.0.1:${INTERNAL_PORT(slot)}\n}`);
-  if (domain) blocks.unshift(`${domain} {\n  respond "Software Factory: Vorschauen laufen auf eigenen Ports." 200\n}`);
+  if (domain) blocks.unshift(domainBlock(cfg, domain, liveHash));
   return `${global}\n\n${blocks.join("\n\n")}\n`;
 }
 
 async function writeCaddy(cfg: Config, previews: Preview[]) {
   if (!cfg.preview) return;
   if (!caddyHash) caddyHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", cfg.preview.password])).trim();
-  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), caddyHash));
+  // Eigener Hash für das Live-Passwort, getrennt vom Preview-Hash. Ohne Live-Route wird kein Hash berechnet.
+  const livePassword = liveRouteWanted(cfg) ? cfg.live?.password : undefined;
+  if (livePassword && !caddyLiveHash) {
+    caddyLiveHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", livePassword])).trim();
+  }
+  const liveHash = livePassword ? caddyLiveHash ?? undefined : undefined;
+  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), caddyHash, liveHash));
   const running = (await docker(["ps", "--filter", "name=^sf-caddy$", "--format", "{{.Names}}"])).trim();
   if (!running || !caddyFresh) {
     await docker(["rm", "-f", "sf-caddy"]).catch(() => {});
