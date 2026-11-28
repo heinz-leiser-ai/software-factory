@@ -12,8 +12,11 @@ const fixture = JSON.parse(
 );
 
 const JOBS_DIR = new URL("./fixtures/jobs/", import.meta.url);
+// Gleiches gemeinsames Lesebudget wie in live.ts: erst claude.err (max. 4 KB),
+// dann claude.jsonl mit dem Rest. Die Reserve deckt die JSON-Hülle.
 const MAX_LOG_BYTES = 512 * 1024;
-const MAX_ERR_LOG_BYTES = 64 * 1024;
+const MAX_LOG_JSON_OVERHEAD = 32 * 1024;
+const MAX_ERR_LOG_BYTES = 4 * 1024;
 
 function shift(iso, offsetMs) {
   if (typeof iso !== "string" || Number.isNaN(Date.parse(iso))) return iso;
@@ -93,7 +96,7 @@ export function createDemoSource(base = fixture) {
     const dir = new URL(`${id}/`, JOBS_DIR);
     const err = readLiveFileInfo(fileURLToPath(new URL("claude.err", dir)), MAX_ERR_LOG_BYTES);
     const errBytes = err ? err.size - err.start : 0;
-    const budget = Math.max(0, MAX_LOG_BYTES - errBytes);
+    const budget = Math.max(0, MAX_LOG_BYTES - MAX_LOG_JSON_OVERHEAD - errBytes);
     const jsonl = readLiveFileInfo(fileURLToPath(new URL("claude.jsonl", dir)), budget);
     return buildLogResponse(id, jsonl, err, tail);
   }

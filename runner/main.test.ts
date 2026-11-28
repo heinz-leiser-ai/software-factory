@@ -9,8 +9,9 @@ import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, loadConfig, readJobFile,
-  redact, reworksSinceApproval, setFactoryLogin, startLiveSafe, writeJobFile, type Config,
+  bcryptHash, buildPrompt, caddyConfig, humanCommentsSinceFactory, lastFactoryMarker, loadConfig,
+  readJobFile, redact, reworksSinceApproval, setFactoryLogin, startLiveSafe, writeJobFile,
+  type Config,
 } from "./main.ts";
 import { LIVE_DEFAULTS, type LiveSource } from "../live/live.ts";
 
@@ -242,6 +243,28 @@ test("Caddy: ohne live.enabled, ohne Passwort oder ohne Domain entsteht keine Li
     assert.ok(!out.includes("/live"), `${name}: keine Live-Route`);
     assert.ok(!out.includes(LIVE_HASH), `${name}: kein Live-Hash`);
   }
+});
+
+test("bcryptHash cached pro Passwort und rechnet nach einer Passwortänderung neu", async () => {
+  const calls: string[] = [];
+  const fakeRun = async (args: string[]): Promise<string> => {
+    calls.push(args.join(" "));
+    return `  HASH(${args[args.length - 1]})  \n`;
+  };
+
+  const first = await bcryptHash("preview-alt", fakeRun);
+  assert.equal(first, "HASH(preview-alt)");
+  assert.equal(await bcryptHash("preview-alt", fakeRun), first);
+  assert.equal(calls.length, 1, "dasselbe Passwort nutzt den Cache");
+
+  const live = await bcryptHash("live-eigen", fakeRun);
+  assert.equal(live, "HASH(live-eigen)");
+  assert.equal(calls.length, 2, "ein anderes Passwort bekommt einen eigenen Hash");
+
+  const changed = await bcryptHash("preview-neu", fakeRun);
+  assert.equal(changed, "HASH(preview-neu)");
+  assert.equal(calls.length, 3, "eine Passwortänderung rechnet neu");
+  assert.notEqual(changed, first);
 });
 
 test("Caddy: Aufruf mit drei Argumenten enthält keine Live-Route (alter Vertrag)", () => {

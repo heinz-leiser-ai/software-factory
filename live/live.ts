@@ -6,6 +6,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  lstatSync,
   openSync,
   readFileSync,
   readSync,
@@ -13,6 +14,9 @@ import {
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { redact } from "./redact.ts";
+
+export { redact };
 
 /** Konfiguration des Live-Servers; wird auch vom Runner genutzt. */
 export type LiveConfig = {
@@ -96,10 +100,9 @@ export type Overview = {
 /** Ein abgeschnittener Log-Block, z. B. für claude.jsonl oder claude.err. */
 export type LogChunk = { lines: string[]; truncated: boolean; note?: string };
 
-/** Antwort des Log-Endpunkts (wird in einem späteren Ticket ausgeliefert). */
+/** Antwort des Log-Endpunkts: je ein Block für claude.jsonl und claude.err. */
 export type LogResponse = {
   jobId: string;
-  lines: string[];
   truncated: boolean;
   note?: string;
   jsonl?: LogChunk;
@@ -107,8 +110,8 @@ export type LogResponse = {
 };
 
 /**
- * Datenquelle des Leitstands. `job` und `log` kommen mit einem späteren Ticket;
- * die Methoden sind deshalb optional.
+ * Datenquelle des Leitstands. `job` und `log` liefern Details und den Log-Tail;
+ * Quellen ohne diese Endpunkte lassen die Methoden weg.
  */
 export type LiveSource = {
   overview(now: Date): Promise<Overview> | Overview;
@@ -168,24 +171,8 @@ export function readLiveFile(path: string, maxBytes = 1_000_000): string | null 
 }
 
 // ---------- Redaction ----------
-// Alles, was in API-Antworten oder in die Oberfläche geht, läuft hier durch.
-// Tokens, Header und Zugangsdaten werden ersetzt, nie weitergereicht.
-
-const REDACTED = "[Zugangsdaten entfernt]";
-
-export function redact(text: string): string {
-  return text
-    .replace(/sk-ant-[A-Za-z0-9_-]+/g, REDACTED)
-    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, REDACTED)
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, REDACTED)
-    .replace(
-      /\b(GH_TOKEN|GITHUB_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=\S+/g,
-      `$1=${REDACTED}`,
-    )
-    .replace(/(ANTHROPIC_[A-Z0-9_]+)=[^\r\n]*/g, `$1=${REDACTED}`)
-    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, `$1 ${REDACTED}`)
-    .replace(/\b(Authorization\s*:\s*)[^\r\n]+/gi, `$1${REDACTED}`);
-}
+// Alles, was in API-Antworten oder in die Oberfläche geht, läuft durch `redact`
+// aus live/redact.ts; der Runner nutzt dieselbe Funktion.
 
 /** Redigiert jedes String-Feld einer JSON-fähigen Struktur, ohne sie zu verändern. */
 function redactDeep<T>(value: T): T {
@@ -347,8 +334,11 @@ const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const MAX_JSONL_BYTES = 512 * 1024;
 const MAX_ERR_BYTES = 4096;
 const MAX_LAST_LOG = 200;
+/** Gemeinsames Lesebudget pro Log-Anfrage; claude.err und claude.jsonl teilen es. */
 const MAX_LOG_BYTES = 512 * 1024;
-const MAX_LOG_ERR_BYTES = 64 * 1024;
+/** Reserve für die JSON-Hülle, damit die Antwort selbst unter 512 KB bleibt. */
+const MAX_LOG_JSON_OVERHEAD = 32 * 1024;
+const MAX_LOG_READ_BYTES = MAX_LOG_BYTES - MAX_LOG_JSON_OVERHEAD;
 const MAX_METRICS_BYTES = 512 * 1024;
 const RECENT_WINDOW_MS = 60 * 60 * 1000;
 const DEFAULT_TAIL = 300;
@@ -363,6 +353,23 @@ function validJobId(id: string): boolean {
 function validRepo(repo: string): boolean {
   if (!REPO_PATTERN.test(repo)) return false;
   return repo.split("/").every((part) => part !== "." && part !== "..");
+}
+
+/**
+ * Löst den Job-Ordner ausschliesslich aus Repo und Issue auf. Nur ein echtes
+ * Verzeichnis ist ein Ziel; ein Symlink oder eine fehlende Datei ergibt `null`.
+ * `O_NOFOLLOW` auf den Dateien schützt nicht gegen einen verlinkten Ordner.
+ */
+export function jobDirFor(dataDir: string, repo: string, issue: number): string | null {
+  if (!validRepo(repo) || !Number.isInteger(issue) || issue <= 0) return null;
+  const dir = join(dataDir, "jobs", `${repo.replace("/", "__")}__${issue}`);
+  try {
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink()) return null;
+    return dir;
+  } catch {
+    return null;
+  }
 }
 
 function optionalString(value: unknown): string | null {
@@ -479,7 +486,7 @@ export type HealthInput = {
  * und Schwellen ab. Reine Funktion ohne Seiteneffekte.
  *
  * `!running` → `exited`; kein gültiges Event → `no-events`;
- * Alter < quiet → `ok`; Alter < stale → `quiet`; sonst `stale`.
+ * Alter < quiet → `ok`; Alter ≤ stale → `quiet`; erst darüber → `stale`.
  */
 export function healthOf(input: HealthInput): Health {
   if (!input.running) return "exited";
@@ -493,7 +500,7 @@ export function healthOf(input: HealthInput): Health {
   const quiet = input.quietAfterSeconds ?? LIVE_DEFAULTS.quietAfterSeconds;
   const stale = input.staleAfterSeconds ?? LIVE_DEFAULTS.staleAfterSeconds;
   if (ageMs < quiet * 1000) return "ok";
-  if (ageMs < stale * 1000) return "quiet";
+  if (ageMs <= stale * 1000) return "quiet";
   return "stale";
 }
 
@@ -595,12 +602,11 @@ export function buildLogResponse(
   errRead: SafeRead | null,
   tail: number,
 ): LogResponse {
-  const jsonl = logChunk(jsonlRead, tail, "claude.jsonl", MAX_LOG_BYTES);
-  const err = logChunk(errRead, tail, "claude.err", MAX_LOG_ERR_BYTES);
+  const jsonl = logChunk(jsonlRead, tail, "claude.jsonl", MAX_LOG_READ_BYTES);
+  const err = logChunk(errRead, tail, "claude.err", MAX_ERR_BYTES);
   const truncated = jsonl.truncated || err.truncated;
   return {
     jobId,
-    lines: jsonl.lines,
     truncated,
     ...(truncated ? { note: "Ein Teil des Logs wurde gekürzt." } : {}),
     jsonl,
@@ -611,18 +617,20 @@ export function buildLogResponse(
 function emptyLogResponse(jobId: string, note: string): LogResponse {
   return {
     jobId,
-    lines: [],
     truncated: false,
     jsonl: { lines: [], truncated: false, note },
     err: { lines: [], truncated: false, note },
   };
 }
 
-/** Liest claude.err und claude.jsonl eines Job-Ordners mit dem 512-KB-Budget. */
+/**
+ * Liest claude.err und claude.jsonl eines Job-Ordners mit einem gemeinsamen
+ * Lesebudget. claude.err bekommt höchstens 4 KB, claude.jsonl den Rest.
+ */
 function readJobLog(jobId: string, dir: string, tail: number): LogResponse {
-  const err = readLiveFileInfo(join(dir, "claude.err"), MAX_LOG_ERR_BYTES);
+  const err = readLiveFileInfo(join(dir, "claude.err"), MAX_ERR_BYTES);
   const errBytes = err ? err.size - err.start : 0;
-  const jsonlBudget = Math.max(0, MAX_LOG_BYTES - errBytes);
+  const jsonlBudget = Math.max(0, MAX_LOG_READ_BYTES - errBytes);
   const jsonl = readLiveFileInfo(join(dir, "claude.jsonl"), jsonlBudget);
   return buildLogResponse(jobId, jsonl, err, tail);
 }
@@ -651,10 +659,9 @@ async function resolveLogTarget(
   const issue = Number(labels["sf.issue"]);
   if (!Number.isInteger(issue) || issue <= 0) return null;
 
-  return {
-    kind: "regular",
-    dir: join(opts.dataDir, "jobs", `${repo.replace("/", "__")}__${issue}`),
-  };
+  const dir = jobDirFor(opts.dataDir, repo, issue);
+  if (!dir) return null;
+  return { kind: "regular", dir };
 }
 
 function containerInfo(
@@ -683,14 +690,16 @@ function regularJob(
   if (!Number.isInteger(issue) || issue <= 0) return null;
 
   const running = info.State?.Running === true;
-  const dir = join(opts.dataDir, "jobs", `${repo.replace("/", "__")}__${issue}`);
-  const status = readStatusFile(dir);
-  const jsonl = readLiveFileInfo(join(dir, "claude.jsonl"), MAX_JSONL_BYTES);
+  // Fehlt der Ordner oder ist er ein Symlink, bleibt der Job sichtbar, aber ohne
+  // Inhalte aus dem Ordner (Status, Aktivität, Log).
+  const dir = jobDirFor(opts.dataDir, repo, issue);
+  const status = dir ? readStatusFile(dir) : {};
+  const jsonl = dir ? readLiveFileInfo(join(dir, "claude.jsonl"), MAX_JSONL_BYTES) : null;
   const parsed = parseClaudeJsonl(
     jsonl?.text ?? "",
     jsonl ? new Date(jsonl.mtimeMs).toISOString() : null,
   );
-  const errTail = lastLine(readLiveFile(join(dir, "claude.err"), MAX_ERR_BYTES));
+  const errTail = dir ? lastLine(readLiveFile(join(dir, "claude.err"), MAX_ERR_BYTES)) : null;
 
   const startedAt =
     validIso(info.State?.StartedAt) ?? new Date(nowMs).toISOString();

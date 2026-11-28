@@ -13,6 +13,9 @@ import {
   createDockerSource, LIVE_DEFAULTS, startLiveServer,
   type LiveConfig, type LiveSource,
 } from "../live/live.ts";
+import { redact } from "../live/redact.ts";
+
+export { redact };
 
 export type Config = {
   repos: string[];
@@ -163,15 +166,6 @@ export function writeJobFile(path: string, content: string, uid = CONTAINER_UID,
 const readJobJson = (path: string, maxBytes = 200_000): any => {
   try { return JSON.parse(readJobFile(path, maxBytes) ?? ""); } catch { return null; }
 };
-
-/** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
-export function redact(text: string): string {
-  return text
-    .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]")
-    .replace(/ANTHROPIC_CUSTOM_HEADERS=[^\n]*/g, "ANTHROPIC_CUSTOM_HEADERS=[entfernt]");
-}
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
@@ -518,8 +512,9 @@ async function finish(cfg: Config, c: Container, reason?: string) {
 const CADDYFILE = "/etc/software-factory/Caddyfile";
 const PREVIEW_PORT = (slot: number) => 4000 + slot; // von außen erreichbar (mit Passwort)
 const INTERNAL_PORT = (slot: number) => 5000 + slot; // nur lokal, dahinter läuft die App
-let caddyHash: string | null = null; // bcrypt für die Vorschauen (Preview-Passwort)
-let caddyLiveHash: string | null = null; // eigener bcrypt für den Live-Leitstand
+// bcrypt-Hashes pro Passwort. Der Cache schlüsselt auf das Passwort, damit nach
+// einer Passwortänderung ein neuer Hash entsteht; Preview und Live teilen ihn.
+const caddyHashes = new Map<string, string>();
 let caddyFresh = false; // Caddy einmal pro Runner-Start neu aufsetzen (Konfiguration kann sich geändert haben)
 const previewNoticePosted = new Set<string>();
 
@@ -578,16 +573,32 @@ export function caddyConfig(cfg: Config, slots: number[], hash: string, liveHash
   return `${global}\n\n${blocks.join("\n\n")}\n`;
 }
 
+/**
+ * bcrypt-Hash für ein Passwort. Pro Passwort wird der Hash einmal berechnet und
+ * zwischengespeichert; eine Passwortänderung ergibt so einen neuen Hash statt
+ * des alten. Preview und Live nutzen denselben Cache, ihre Passwörter bleiben
+ * aber getrennt.
+ */
+export async function bcryptHash(
+  password: string,
+  run: (args: string[]) => Promise<string> = docker,
+): Promise<string> {
+  const cached = caddyHashes.get(password);
+  if (cached) return cached;
+  const hash = (await run([
+    "run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", password,
+  ])).trim();
+  caddyHashes.set(password, hash);
+  return hash;
+}
+
 async function writeCaddy(cfg: Config, previews: Preview[]) {
   if (!cfg.preview) return;
-  if (!caddyHash) caddyHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", cfg.preview.password])).trim();
+  const previewHash = await bcryptHash(cfg.preview.password);
   // Eigener Hash für das Live-Passwort, getrennt vom Preview-Hash. Ohne Live-Route wird kein Hash berechnet.
   const livePassword = liveRouteWanted(cfg) ? cfg.live?.password : undefined;
-  if (livePassword && !caddyLiveHash) {
-    caddyLiveHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", livePassword])).trim();
-  }
-  const liveHash = livePassword ? caddyLiveHash ?? undefined : undefined;
-  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), caddyHash, liveHash));
+  const liveHash = livePassword ? await bcryptHash(livePassword) : undefined;
+  writeFileSync(CADDYFILE, caddyConfig(cfg, previews.map((p) => p.slot), previewHash, liveHash));
   const running = (await docker(["ps", "--filter", "name=^sf-caddy$", "--format", "{{.Names}}"])).trim();
   if (!running || !caddyFresh) {
     await docker(["rm", "-f", "sf-caddy"]).catch(() => {});

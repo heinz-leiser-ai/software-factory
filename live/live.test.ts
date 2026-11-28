@@ -3,7 +3,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import {
   mkdirSync,
   mkdtempSync,
@@ -11,8 +12,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   computeSlots,
   createDockerSource,
@@ -86,6 +89,100 @@ test("Demo-Server liefert die Startseite mit relativen URLs", async () => {
     assert.ok(!html.includes('"/api/'), "keine absoluten API-URLs in der Oberfläche");
     assert.match(html, /2000/, "die Oberfläche pollt alle 2000 ms");
   });
+});
+
+const DEMO_PATH = fileURLToPath(new URL("./demo.mjs", import.meta.url));
+
+/** Reserviert kurz einen freien Port und gibt ihn wieder frei. */
+async function freePort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const server = createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close();
+        reject(new Error("Kein freier Port gefunden."));
+        return;
+      }
+      const port = address.port;
+      server.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+/** Wartet höchstens fünf Sekunden, bis der Demo-Prozess antwortet. */
+async function waitForDemo(
+  child: ChildProcess,
+  port: number,
+  stderr: () => string,
+): Promise<void> {
+  const base = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 5000;
+  let lastError: unknown = null;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`Demo-Prozess vorzeitig beendet. ${stderr()}`);
+    }
+    try {
+      const res = await fetch(`${base}/`, { signal: AbortSignal.timeout(1000) });
+      await res.text();
+      if (res.status === 200) return;
+      lastError = new Error(`HTTP ${res.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(`Demo-Server nicht bereit: ${String(lastError)} ${stderr()}`);
+}
+
+/** Beendet den Demo-Prozess, notfalls mit SIGKILL, und wartet auf das Ende. */
+async function stopChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  child.kill("SIGTERM");
+  const exited = await Promise.race([
+    once(child, "exit").then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 2000)),
+  ]);
+  if (!exited && child.exitCode === null && child.signalCode === null) {
+    child.kill("SIGKILL");
+    await Promise.race([
+      once(child, "exit"),
+      new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+    ]);
+  }
+}
+
+test("Demo-Prozess startet mit freiem Port und liefert Seite und Übersicht", async () => {
+  const port = await freePort();
+  const child = spawn(process.execPath, [DEMO_PATH], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+
+  try {
+    await waitForDemo(child, port, () => stderr);
+
+    const index = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(index.status, 200);
+    assert.match(index.headers.get("content-type") ?? "", /text\/html/);
+    assert.ok((await index.text()).includes("<!doctype html>"));
+
+    const overview = await fetch(`http://127.0.0.1:${port}/api/overview`);
+    assert.equal(overview.status, 200);
+    assert.match(overview.headers.get("content-type") ?? "", /application\/json/);
+    const data = (await overview.json()) as Overview;
+    assert.equal(data.demo, true);
+    assert.ok(Array.isArray(data.jobs) && data.jobs.length > 0, "die Demo liefert Job-Karten");
+  } finally {
+    await stopChild(child);
+  }
 });
 
 test("Oberfläche nennt Stillstand, Beendet und fehlendes Log", async () => {
@@ -259,8 +356,20 @@ test("healthOf: ok, quiet und stale an festen Zeitpunkten mit den Standardwerten
   assert.equal(at(119), "ok");
   assert.equal(at(120), "quiet", "exakt quietAfterSeconds ist quiet");
   assert.equal(at(599), "quiet");
-  assert.equal(at(600), "stale", "exakt staleAfterSeconds ist stale");
+  assert.equal(at(600), "quiet", "exakt staleAfterSeconds ist noch quiet");
   assert.equal(at(601), "stale");
+});
+
+test("healthOf: stale gilt erst über staleAfterSeconds, nicht an der Grenze", () => {
+  const atMs = (ageMs: number) =>
+    healthOf({
+      running: true,
+      lastEventAt: new Date(HEALTH_NOW.getTime() - ageMs).toISOString(),
+      now: HEALTH_NOW,
+    });
+
+  assert.equal(atMs(600_000), "quiet", "exakt 600 s ist quiet");
+  assert.equal(atMs(600_001), "stale", "600 s und 1 ms ist stale");
 });
 
 test("healthOf: konfigurierbare Schwellen 60/300", () => {
@@ -276,7 +385,8 @@ test("healthOf: konfigurierbare Schwellen 60/300", () => {
   assert.equal(at(59), "ok");
   assert.equal(at(60), "quiet", "exakt quietAfterSeconds ist quiet");
   assert.equal(at(299), "quiet");
-  assert.equal(at(300), "stale", "exakt staleAfterSeconds ist stale");
+  assert.equal(at(300), "quiet", "exakt staleAfterSeconds ist noch quiet");
+  assert.equal(at(301), "stale");
   assert.equal(at(3000), "stale");
 });
 
@@ -785,6 +895,42 @@ test("Collector folgt keinen Symlinks aus dem Job-Ordner", async () => {
   assert.ok(!JSON.stringify(overview).includes("TOPSECRET"));
 });
 
+test("Collector liest keinen als Symlink angelegten Job-Ordner", async () => {
+  const dataDir = tmp();
+  const target = join(tmp(), "geheim");
+  mkdirSync(target, { recursive: true });
+  writeFileSync(
+    join(target, "status.json"),
+    JSON.stringify({ status: "working", step: "implementing", summary: "GEHEIM-STATUS" }),
+  );
+  writeFileSync(join(target, "claude.err"), "GEHEIM-ERR\n");
+  writeFileSync(join(target, "claude.jsonl"), toolLine("GeheimTool", 1, "GEHEIM-LOG"));
+  mkdirSync(join(dataDir, "jobs"), { recursive: true });
+  symlinkSync(target, join(dataDir, "jobs", `${REPO_DIR}__7`), "dir");
+
+  const source = regularSource(dataDir);
+  const overview = await source.overview(NOW);
+  assert.equal(overview.jobs.length, 1, "der Container erscheint weiterhin als Job");
+  const job = overview.jobs[0];
+  assert.equal(job.status, null);
+  assert.equal(job.summary, null);
+  assert.equal(job.activity, null);
+  assert.equal(job.lastLog, null);
+  assert.ok(!JSON.stringify(overview).includes("GEHEIM"), "keine Inhalte aus dem Linkziel");
+
+  await withServer(source, async (base) => {
+    const detail = await fetch(`${base}/api/jobs/sf-acme-widget-7`);
+    assert.equal(detail.status, 200);
+    const detailBody = await detail.text();
+    assert.ok(!detailBody.includes("GEHEIM"), "die Detailantwort enthält keine Linkziele");
+
+    const log = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=5`);
+    assert.equal(log.status, 404, "für einen Symlink-Ordner gibt es kein Log");
+    const logBody = await log.text();
+    assert.ok(!logBody.includes("GEHEIM"), "die Logantwort enthält keine Linkziele");
+  });
+});
+
 // ---------- Details und Log (Ticket #6) ----------
 
 const JOB_LABELS = {
@@ -880,7 +1026,7 @@ test("Log liefert claude.jsonl und claude.err getrennt, begrenzt und gekürzt", 
     assert.equal(data.err.lines.length, 3, "claude.err wird ebenfalls begrenzt");
     assert.equal(data.err.truncated, false);
     assert.equal(data.truncated, true);
-    assert.equal(data.lines.length, 3, "die Hauptzeilen entsprechen claude.jsonl");
+    assert.equal(data.lines, undefined, "kein doppeltes Top-Level-lines mehr");
   });
 });
 
@@ -902,7 +1048,9 @@ test("Log ohne Dateien ist ein leerer Block mit Hinweis, kein Fehler", async () 
 });
 
 test("Log weist ungültige tail-Werte mit 400 und verständlicher Meldung ab", async () => {
-  await withServer(regularSource(tmp()), async (base) => {
+  const dataDir = tmp();
+  jobDir(dataDir, REPO, 7); // gültige Anfragen brauchen einen echten Job-Ordner
+  await withServer(regularSource(dataDir), async (base) => {
     for (const tail of ["abc", "0", "-1", "1.5", "1001", "", "1e3", " 5"]) {
       const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=${encodeURIComponent(tail)}`);
       assert.equal(res.status, 400, `tail=${JSON.stringify(tail)} muss 400 liefern`);
@@ -992,6 +1140,49 @@ test("Log-Antworten sind redigiert", async () => {
     }
     assert.ok(body.includes("[Zugangsdaten entfernt]"));
     assert.doesNotThrow(() => JSON.parse(body), "redigiertes JSON bleibt gültig");
+  });
+});
+
+test("Log teilt sich 512 KB gemeinsames Budget und bleibt als Antwort darunter", async () => {
+  const dataDir = tmp();
+  const dir = jobDir(dataDir, REPO, 7);
+  // claude.err nutzt seine 4 KB voll aus, claude.jsonl bekommt den Rest.
+  writeFileSync(join(dir, "claude.err"), "e".repeat(4096));
+  const entries = Array.from({ length: 1000 }, (_, i) =>
+    line({
+      type: "assistant",
+      session_id: "s1",
+      timestamp: `2026-11-28T10:04:${String(i % 60).padStart(2, "0")}Z`,
+      message: {
+        content: [
+          {
+            type: "tool_use",
+            name: "Read",
+            input: { file_path: `datei-${i}-${"x".repeat(480)}.ts` },
+          },
+        ],
+      },
+    }),
+  );
+  writeFileSync(join(dir, "claude.jsonl"), entries.join(""));
+
+  await withServer(regularSource(dataDir), async (base) => {
+    const res = await fetch(`${base}/api/jobs/sf-acme-widget-7/log?tail=1000`);
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.ok(
+      Buffer.byteLength(body, "utf8") <= 512 * 1024,
+      "die Antwort bleibt unter 512 KB",
+    );
+
+    const data = JSON.parse(body);
+    assert.equal(data.lines, undefined, "kein doppeltes Top-Level-lines");
+    assert.ok(data.jsonl.lines.length > 0);
+    assert.ok(data.err.lines.length > 0);
+    assert.ok(
+      data.jsonl.lines.join("\n").length + data.err.lines.join("\n").length <= 512 * 1024,
+      "claude.err und claude.jsonl teilen das Lesebudget",
+    );
   });
 });
 
